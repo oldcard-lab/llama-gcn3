@@ -1,0 +1,50 @@
+From ac1daaf226b3c1d34f838d7613139ced5d337190 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:33:15 -0600
+Subject: [PATCH 16/17] server: visit parent slots before children in the fair
+ prefill pass
+
+The whole-batch pass of --prefill-fair pushed unsplittable slots in slot
+order. A child slot visited before its parent is still in WAIT_OTHER and
+is skipped; when the parent finishes the shared prefix in the same step
+the child becomes STARTED but is not visited again, so it started one
+step late. Push parents first, as the two later passes already do. With
+no parent/child slots the order is unchanged.
+---
+ tools/server/server-context.cpp | 20 ++++++++++++++------
+ 1 file changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 5d7d091f..7a714a8c 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4808,12 +4808,20 @@ private:
+                 // the original order: a splittable prompt can then never take their place,
+                 // so one that fits in an empty batch is placed in the first such step.
+                 std::vector<server_slot *> prefill_order;
+-                for (auto & slot : slots) {
+-                    if (!slot.is_processing() || !slot.task) {
+-                        continue;
+-                    }
+-                    if (!slot.can_split() || slot.task->type == SERVER_TASK_TYPE_DECISION) {
+-                        prefill_order.push_back(&slot);
++                // parents before children, as in the two passes below: a child waits in
++                // WAIT_OTHER for its parent's shared prefix, and is not visited again once
++                // the parent starts it, so visiting it first would delay it by one step
++                for (int pass = 0; pass < 2; ++pass) {
++                    for (auto & slot : slots) {
++                        if (!slot.is_processing() || !slot.task) {
++                            continue;
++                        }
++                        if (!slot.can_split() || slot.task->type == SERVER_TASK_TYPE_DECISION) {
++                            if (slot.task->is_child() != (pass == 1)) {
++                                continue;
++                            }
++                            prefill_order.push_back(&slot);
++                        }
+                     }
+                 }
+ 
+-- 
+2.56.1.windows.1
+

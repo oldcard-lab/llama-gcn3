@@ -1,0 +1,319 @@
+From 8ae771a9a2faf96c3a8345425ab4d5cd3c5ffcd1 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 11:58:26 -0600
+Subject: [PATCH 12/17] llama: exact no-cache attention mask and F32 K/V for
+ encoders on Vulkan/CPU contexts
+
+Encoder graphs (BERT, XLM-R: embeddings and rerankers) build a KQ mask padded to a multiple of 256 like the KV cache,
+pad K and V to that width and cast them to F16 for flash attention. Without a KV cache the padding only adds -inf
+columns, and the Vulkan and CPU flash-attention kernels take unpadded F32 K/V, so each layer spends two PAD and two
+CPY dispatches on nothing.
+
+When every backend of the context that could run flash attention is Vulkan or CPU (decided once, from the context's
+backend list, before the scheduler and any graph exist), size the no-cache mask to n_tokens, skip the zero-width PAD
+nodes, and keep F32 K/V in the no-cache flash-attention path. Any other backend (Metal, CUDA, SYCL, RPC, every
+accelerator except BLAS) keeps today's graph node for node; the cached path and T5 decoder attention are unchanged.
+LLAMA_ENC_MASK_EXACT=0 and LLAMA_ENC_KV_F32=0 turn the two parts off. test-backend-ops gains FLASH_ATTN_EXT cases at
+kv = 113 with permuted and grouped-query F32 K/V.
+
+Assisted-by: SubQ Savant 1.4 (code)
+Assisted-by: Codex gpt-6.2-astra (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/llama-context.cpp      | 101 +++++++++++++++++++++++++++++++++++++
+ src/llama-cparams.h        |   2 +
+ src/llama-graph.cpp        |  46 +++++++++++------
+ src/llama-graph.h          |   5 +-
+ src/models/clef.cpp        |   5 +-
+ tests/test-backend-ops.cpp |   6 +++
+ 6 files changed, 146 insertions(+), 19 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 67055520..0d487233 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -168,6 +168,83 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
+     /*.n_tokens_per_seq =*/ 1,
+ };
+ 
++static bool enc_device_is_vulkan_or_cpu(ggml_backend_dev_t dev) {
++    if (dev == nullptr) {
++        return false;
++    }
++    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++        return true;
++    }
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++    const char * name = reg ? ggml_backend_reg_name(reg) : nullptr;
++    return name != nullptr && strcmp(name, "Vulkan") == 0;
++}
++
++// Whether this backend could receive a FLASH_ATTN_EXT node. The scheduler assigns an
++// unassigned node to any backend whose supports_op() accepts it (ggml-backend.cpp), not only
++// to the devices that own the model's layers: a GPU with zero assigned layers, a device from
++// ctx_other, an accelerator or an RPC backend can all be considered. GPUs, RPC (reported as a
++// GPU), meta devices and every accelerator except BLAS are treated as FA targets (no probe can
++// prove an accelerator rejects every encoder shape).
++static bool enc_backend_can_run_fa(ggml_backend_t backend, ggml_context * ctx_probe) {
++    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++    if (dev == nullptr) {
++        return true;
++    }
++    if (enc_device_is_vulkan_or_cpu(dev)) {
++        return true;
++    }
++    // a GPU (or a meta device wrapping GPUs) is a flash-attention target even if the
++    // minimal probe below happens not to match its shape restrictions
++    const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev); // the function hides the enum's name
++    if (type == GGML_BACKEND_DEVICE_TYPE_GPU ||
++        type == GGML_BACKEND_DEVICE_TYPE_IGPU ||
++        type == GGML_BACKEND_DEVICE_TYPE_META) {
++        return true;
++    }
++
++    // Accelerators: no single probe shape can prove an accelerator will never accept some encoder's flash-attention
++    // node (a loadable accelerator could reject one shape and accept another), so every accelerator counts as a
++    // flash-attention target, which keeps both switches off, except BLAS, which only runs matrix products.
++    GGML_UNUSED(ctx_probe);
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++    const char * reg_name = reg ? ggml_backend_reg_name(reg) : nullptr;
++    return !(reg_name != nullptr && strcmp(reg_name, "BLAS") == 0);
++}
++
++// Both no-cache encoder optimizations are enabled only when every backend in this context's
++// scheduler that can run flash attention is Vulkan or CPU: Metal's tail copy over-reads strided
++// F32 K/V, and CUDA/SYCL can lose their flash-attention kernel at an exact mask width for some
++// head sizes. The scheduler's own backend list is used, not the model's layer devices, so this
++// also covers --no-kv-offload, GPUs with no layers, ctx_other devices, accelerators and RPC.
++//
++// T5 encoder: enabling the mask switch narrows the KQ mask to the exact token count, but its
++// relative-position bias keeps it on non-flash attention, so the F32 K/V switch has no effect
++// there.
++static bool enc_opt_backends_ok(const std::vector<ggml_backend_ptr> & backends) {
++    ggml_init_params ip = {
++        /*.mem_size   =*/ 64*1024,
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context * ctx_probe = ggml_init(ip);
++    if (ctx_probe == nullptr) {
++        return false;
++    }
++
++    bool ok = true;
++    for (const auto & backend : backends) {
++        if (enc_backend_can_run_fa(backend.get(), ctx_probe) &&
++            !enc_device_is_vulkan_or_cpu(ggml_backend_get_device(backend.get()))) {
++            ok = false;
++            break;
++        }
++    }
++
++    ggml_free(ctx_probe);
++    return ok;
++}
++
+ llama_context::llama_context(
+         const llama_model & model,
+               llama_context_params params) :
+@@ -516,6 +593,30 @@ llama_context::llama_context(
+             }
+         }
+ 
++        // no-cache (encoder) graph optimizations, each switch can be turned off to measure it apart.
++        // Decide once, from the scheduler's backend list (above), before any graph - including the
++        // reservation and warm-up graphs built by sched_reserve() - is created, so the value cannot
++        // differ between graphs of this context.
++        {
++            const bool backends_ok = enc_opt_backends_ok(backends);
++            if (!backends_ok) {
++                LLAMA_LOG_INFO("%s: flash attention can run on a non-Vulkan/CPU backend, "
++                        "disabling the no-cache encoder optimizations\n", __func__);
++            }
++
++            const char * LLAMA_ENC_MASK_EXACT = getenv("LLAMA_ENC_MASK_EXACT");
++            cparams.enc_mask_exact = (LLAMA_ENC_MASK_EXACT ? (atoi(LLAMA_ENC_MASK_EXACT) != 0) : true) && backends_ok;
++            if (!cparams.enc_mask_exact && LLAMA_ENC_MASK_EXACT) {
++                LLAMA_LOG_INFO("%s: LLAMA_ENC_MASK_EXACT set, padding the no-cache KQ mask to 256\n", __func__);
++            }
++
++            const char * LLAMA_ENC_KV_F32 = getenv("LLAMA_ENC_KV_F32");
++            cparams.enc_kv_f32 = (LLAMA_ENC_KV_F32 ? (atoi(LLAMA_ENC_KV_F32) != 0) : true) && backends_ok;
++            if (!cparams.enc_kv_f32 && LLAMA_ENC_KV_F32) {
++                LLAMA_LOG_INFO("%s: LLAMA_ENC_KV_F32 set, casting no-cache FA K/V to F16\n", __func__);
++            }
++        }
++
+         llama_set_abort_callback(this, params.abort_callback, params.abort_callback_data);
+ 
+         // graph outputs buffer
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 52c85bdd..b1bdbdad 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -39,6 +39,8 @@ struct llama_cparams {
+     bool offload_kqv;
+     bool flash_attn;
+     bool auto_fa;
++    bool enc_mask_exact = true; // no-cache path: size the KQ mask to n_tokens instead of GGML_PAD(n_tokens, 256) (LLAMA_ENC_MASK_EXACT); only when every FA-capable scheduler backend is Vulkan/CPU
++    bool enc_kv_f32     = true; // no-cache FA path: keep F32 K/V instead of casting to F16 (LLAMA_ENC_KV_F32); only when every FA-capable scheduler backend is Vulkan/CPU
+     bool fused_lid;          // use fused lightning indexer
+     bool auto_flid;
+     bool fused_dsv4_hc_pre;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 5a080d65..515d6280 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3368,7 +3368,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+          ggml_tensor * v_mla,
+              int64_t   n_kv_max,
+                float   kq_scale,
+-                 int   il) const {
++                 int   il,
++                bool   allow_f32_kv) const {
+     const bool v_trans = v->nb[1] > v->nb[2];
+ 
+     // split the batch into streams if needed
+@@ -3394,13 +3395,19 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+             v = ggml_transpose(ctx0, v);
+         }
+ 
+-        // this can happen when KV cache is not used (e.g. an embedding model with non-causal attn)
+-        if (k->type == GGML_TYPE_F32) {
+-            k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+-        }
++        // this can happen when KV cache is not used (e.g. an embedding model with non-causal attn).
++        // Keeping F32 K/V saves the two copies; the flag is set only by the no-cache builder, whose
++        // per-context device policy already guarantees a Vulkan/CPU flash-attention placement.
++        const bool keep_f32 = allow_f32_kv && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32;
+ 
+-        if (v->type == GGML_TYPE_F32) {
+-            v = ggml_cast(ctx0, v, GGML_TYPE_F16);
++        if (!keep_f32) {
++            if (k->type == GGML_TYPE_F32) {
++                k = ggml_cast(ctx0, k, GGML_TYPE_F16);
++            }
++
++            if (v->type == GGML_TYPE_F32) {
++                v = ggml_cast(ctx0, v, GGML_TYPE_F16);
++            }
+         }
+ 
+         if (kv_rows) {
+@@ -3509,8 +3516,10 @@ llm_graph_input_attn_no_cache * llm_graph_context::build_attn_inp_no_cache() con
+     // flash attention requires an f16 mask
+     const auto type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+ 
+-    // note: there is no KV cache, so the KV values are the tokens of the batch, padded like the KV cache (see llama_kv_cache::get_n_kv)
+-    const int64_t n_kv = GGML_PAD(n_tokens, 256);
++    // note: there is no KV cache, so the KV values are the tokens of the batch. The mask is padded like
++    // the KV cache (see llama_kv_cache::get_n_kv) unless cparams.enc_mask_exact is on: the extra columns
++    // are all -inf, so they contribute nothing, and the K/V padding in build_attn() follows this width
++    const int64_t n_kv = cparams.enc_mask_exact ? n_tokens : GGML_PAD(n_tokens, 256);
+ 
+     inp->self_attn_mask.raw = ggml_new_tensor_4d(ctx0, type_mask, n_kv, n_tokens, 1, 1);
+     ggml_set_input(inp->self_attn_mask.raw);
+@@ -3562,16 +3571,21 @@ ggml_tensor * llm_graph_context::build_attn(
+     ggml_tensor * v = v_cur;
+ 
+     // the KV values and the KQ bias are padded with zeros up to the KV dimension of the mask
++    // (with an exact mask this is 0 and the PAD nodes are skipped entirely; with the switch off the PAD nodes are
++    // kept even at zero width, as before: they materialize contiguous K/V that some backends' kernels rely on)
+     const int64_t n_kv_pad = kq_mask->ne[0] - k->ne[2];
++    GGML_ASSERT(n_kv_pad >= 0);
+ 
+-    k = ggml_pad(ctx0, k, 0, 0, n_kv_pad, 0);
+-    v = ggml_pad(ctx0, v, 0, 0, n_kv_pad, 0);
++    if (n_kv_pad > 0 || !cparams.enc_mask_exact) {
++        k = ggml_pad(ctx0, k, 0, 0, n_kv_pad, 0);
++        v = ggml_pad(ctx0, v, 0, 0, n_kv_pad, 0);
+ 
+-    if (kq_b) {
+-        kq_b = ggml_pad(ctx0, kq_b, n_kv_pad, 0, 0, 0);
++        if (kq_b) {
++            kq_b = ggml_pad(ctx0, kq_b, n_kv_pad, 0, 0, 0);
++        }
+     }
+ 
+-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
++    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, cparams.enc_kv_f32);
+     cb(cur, "kqv_out", il);
+ 
+     if (wo) {
+@@ -3720,7 +3734,7 @@ ggml_tensor * llm_graph_context::build_attn(
+     const auto & kq_mask = inp->self_attn_mask.raw;
+     const auto & kv_rows = inp->self_attn_mask.rows;
+ 
+-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
++    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, false);
+     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
+     cb(cur, "kqv_out", il);
+ 
+@@ -4026,7 +4040,7 @@ ggml_tensor * llm_graph_context::build_attn(
+     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
+     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
+ 
+-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
++    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, false);
+     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
+     cb(cur, "kqv_out", il);
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index ebc99f9f..1a5bf8d9 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -352,7 +352,7 @@ public:
+ 
+     void set_input(const llama_ubatch * ubatch) override;
+ 
+-    // n_tokens == n_batch, n_kv == n_tokens padded to 256
++    // n_tokens == n_batch, n_kv == n_tokens (or n_tokens padded to 256 when enc_mask_exact is off)
+     llm_attn_mask self_attn_mask;
+     llm_attn_mask self_attn_mask_swa;
+ 
+@@ -1316,7 +1316,8 @@ struct llm_graph_context {
+             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
+                 int64_t   n_kv_max,
+                   float   kq_scale,
+-                    int   il) const;
++                    int   il,
++                   bool   allow_f32_kv = false) const; // no-cache builder only, see enc_opt_backends_ok
+ 
+     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
+ 
+diff --git a/src/models/clef.cpp b/src/models/clef.cpp
+index 86fed4e8..9368a9d7 100644
+--- a/src/models/clef.cpp
++++ b/src/models/clef.cpp
+@@ -345,7 +345,10 @@ llm_graph_input_attn_no_cache * llama_model_clef::graph::build_attn_inp_causal()
+ 
+     const auto type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+ 
+-    inp->self_attn_mask.raw = ggml_new_tensor_4d(ctx0, type_mask, GGML_PAD(n_tokens, 256), n_tokens, 1, 1);
++    // same switch as build_attn_inp_no_cache(): the exact width makes the K/V padding in build_attn() a no-op
++    const int64_t n_kv = cparams.enc_mask_exact ? n_tokens : GGML_PAD(n_tokens, 256);
++
++    inp->self_attn_mask.raw = ggml_new_tensor_4d(ctx0, type_mask, n_kv, n_tokens, 1, 1);
+     ggml_set_input(inp->self_attn_mask.raw);
+     cb(inp->self_attn_mask.raw, "self_kq_mask", -1);
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index b2dbf9e8..af2be662 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -12980,6 +12980,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 17, 75, false, false, 0, 1.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, false, false, 0, 1.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+ 
++    // exact-width F16 mask with F32 K/V at a non-multiple KV length: permuted and grouped-query K/V
++    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 113, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F32, GGML_TYPE_F32, {0, 2, 1, 3}));
++    test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 113, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F32, GGML_TYPE_F32, {0, 2, 1, 3}));
++    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {4, 1}, 113, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F32, GGML_TYPE_F32));
++    test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {4, 1}, 113, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F32, GGML_TYPE_F32));
++
+     // mixed quant and Q1_0 test cases
+     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_F16));
+-- 
+2.56.1.windows.1
+

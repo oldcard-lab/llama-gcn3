@@ -1,0 +1,82 @@
+From a3c506f2315a40310cad1516663601e94cb92449 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:56:03 -0600
+Subject: [PATCH] opencl: report CUMSUM rows longer than two scan levels as
+ unsupported
+
+ggml_cl_cumsum scans in two levels of nth elements, nth being the
+largest power of two within the kernel work-group size, and asserts
+ne00 <= nth*nth. On a 256-item work-group (AMD GCN) that is 65536, and
+test-backend-ops has CUMSUM rows of 131072 to 2000000 elements: the
+assert aborted the whole test process. supports_op now applies the same
+bound, so such rows fall back to the CPU backend; devices with larger
+work-groups keep their larger limit. supports_op can run before the
+kernels load, so the bound falls back to the device work-group limit
+until the kernel exists.
+
+Found on AMD GCN; the missing check is upstream code. Drafted by a
+Codex worker (gpt-6-luna); the pre-load fallback was added in review.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 9922f226a57e1ff6002e9e0aa6ae86d86ebfcb7c)
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 28 ++++++++++++++++++++++------
+ 1 file changed, 22 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 23c123f..3e29df7 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -11844,6 +11844,20 @@ static bool ggml_cl_mul_mat_can_use_fwht(const ggml_backend_opencl_context * bac
+            ggml_is_contiguous_rows(b) && ggml_is_contiguous(op) && ggml_are_same_shape(b, op);
+ }
+ 
++static int ggml_cl_cumsum_nth(const ggml_backend_opencl_context * backend_ctx, int64_t ne00) {
++    // supports_op can run before load_cl_kernels (kernels load in alloc_buffer), so fall back to
++    // the device limit until the kernel exists; the kernel limit can only be equal or smaller,
++    // and dispatch (which always has the kernel) re-checks with the exact value.
++    const int max_workgroup_size = backend_ctx->kernel_cumsum_blk
++        ? (int) backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_cumsum_blk)
++        : (int) backend_ctx->max_workgroup_size;
++    int nth = 1;
++    while (nth < ne00 && 2*nth <= max_workgroup_size) {
++        nth *= 2;
++    }
++    return nth;
++}
++
+ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+     ggml_backend_opencl_device_context * dev_ctx     = (ggml_backend_opencl_device_context *)dev->context;
+     ggml_backend_opencl_context *        backend_ctx = dev_ctx->backend_ctx;
+@@ -12302,8 +12316,14 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+             return cols <= max_workgroup_size && op->src[0]->type == GGML_TYPE_F32;
+         }
+         case GGML_OP_SUM_ROWS:
+-        case GGML_OP_CUMSUM:
+             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
++        case GGML_OP_CUMSUM: {
++            if (op->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[0])) {
++                return false;
++            }
++            const int nth = ggml_cl_cumsum_nth(backend_ctx, op->src[0]->ne[0]);
++            return op->src[0]->ne[0] <= (int64_t) nth * nth;
++        }
+         case GGML_OP_DSV4_HC_PRE:
+         case GGML_OP_DSV4_HC_POST:
+             for (int i = 0; i < (op->op == GGML_OP_DSV4_HC_PRE ? 2 : 4); ++i) {
+@@ -39149,11 +39169,7 @@ static void ggml_cl_cumsum(ggml_backend_t backend, const ggml_tensor * src0, con
+ 
+     cl_kernel kernel = backend_ctx->kernel_cumsum_blk;
+ 
+-    int max_workgroup_size = backend_ctx->get_kernel_workgroup_size(kernel);
+-    int nth = 1;
+-    while (nth < ne00 && 2*nth <= max_workgroup_size) {
+-        nth *= 2;
+-    }
++    const int nth = ggml_cl_cumsum_nth(backend_ctx, ne00);
+ 
+     GGML_ASSERT(ne00 <= nth*nth);
+ 
+-- 
+2.56.1.windows.1
+

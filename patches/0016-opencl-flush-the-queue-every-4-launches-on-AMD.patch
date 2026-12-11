@@ -1,0 +1,46 @@
+From 36cb34fd061c071c83dd0e358a341759cdae846e Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 11:11:13 -0600
+Subject: [PATCH] opencl: flush the queue every 4 launches on AMD
+
+On the Radeon 530 (AMD-APP 3240.6, Windows) the GPU idled with decode work already queued. The
+open ROCclr PAL backend of the same generation submits a command buffer only after 256 recorded
+operations or an explicit flush; the shipped driver is closed, so that is the likely, not proven,
+mechanism. Flushing every launch helped short-kernel models but cost Qwen3-4B; every 4 launches
+lifted decode on both (gemma-3-1b +35-40%, Qwen3-4B +23-27%). Default 4 on AMD, off elsewhere;
+GGML_OPENCL_FLUSH_EVERY=N overrides (0 disables).
+
+Assisted-by: Muse Code (diagnosis: the missing flush)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 160bd8d..d6f9f96 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1371,7 +1371,20 @@ struct ggml_backend_opencl_context {
+         GGML_UNUSED(tensor);
+         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, NULL));
+ #endif
++        // Hand queued work to the device every N launches. AMD's runtime (AMD-APP/PAL on
++        // Windows, measured on a GCN3 Radeon 530) otherwise holds launches back and the GPU idles
++        // with work already enqueued; flushing every 4 launches lifted decode ~25-35% (every launch costs more on long kernels). Default: 4 on AMD,
++        // off elsewhere; GGML_OPENCL_FLUSH_EVERY=N overrides (0 disables).
++        const int flush_every = [this] {
++            static const char * s = getenv("GGML_OPENCL_FLUSH_EVERY");
++            return s ? atoi(s) : (gpu_family == GPU_FAMILY::AMD ? 4 : 0);
++        }();
++        if (flush_every > 0 && ++launches_since_flush >= flush_every) {
++            launches_since_flush = 0;
++            CL_CHECK(clFlush(queue));
++        }
+     }
++    int launches_since_flush = 0;
+ 
+     const void * get_adreno_bin_kernel(const std::string &kernel_name, size_t *bin_size) const {
+         if (!get_adreno_bin_kernel_func) {
+-- 
+2.56.1.windows.1
+

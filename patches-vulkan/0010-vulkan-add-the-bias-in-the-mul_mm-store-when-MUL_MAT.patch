@@ -1,0 +1,473 @@
+From ba10c23e7e4c8913f55c0cb21762d2f208b83caf Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 03:27:27 -0600
+Subject: [PATCH 10/17] vulkan: add the bias in the mul_mm store when MUL_MAT
+ is followed by ADD
+
+The MUL_MAT + ADD (bias) fusion existed only on the mat-vec path (one row). Encoder models run their projections
+with n = tokens > 8, so every bias was a separate ADD dispatch: 6 of the 10 ADDs per BERT layer.
+
+Give the non-coopmat mul_mm shader an optional bias binding (3) and a bias_enabled push constant, read only when
+the flag is set, and add the bias in the store loop. The fusion is taken for a plain mul_mm with an F32 right-hand
+side and a contiguous, aligned 1-D F32 bias of ne0 elements that does not overlap the output; split-k,
+M-splitting, MUL_MAT_ID and the swapped mat-vec case are excluded, and the accumulation precision comes from the
+MUL_MAT node. Unfused dispatches bind the read-only input to the unused slot. GGML_VK_DISABLE_MM_BIAS_FUSION turns
+it off. test-backend-ops gains MUL_MAT + ADD cases at n = 16, 64 and 512.
+
+Radeon 530 (gfx802), RADV: MUL_MAT_ADD 177/177, MUL_MAT 2592/2592 and MUL_MAT_ID 1160/1160 with and without the
+fusion; decoder perplexity unchanged (gemma-3-1b 10.3877, Qwen3-4B 6.1088); embeddings and reranking agree with
+the CPU backend as before; ADD dispatches per request 98 -> 27 (bge-small) and 196 -> 52 (bge-reranker-v2-m3),
+GPU time per request -14% and -15%.
+
+Assisted-by: SubQ Savant 1.4 (code)
+Assisted-by: Codex gpt-6.2-astra (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h     |   2 +-
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |   4 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   2 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 153 ++++++++++++++++--
+ .../ggml-vulkan/vulkan-shaders/mul_mm.comp    |  32 +++-
+ tests/test-backend-ops.cpp                    |  15 +-
+ 6 files changed, 188 insertions(+), 20 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index f155e833..704e19ba 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -103,7 +103,7 @@ void deferred_memset(void * dst, uint32_t val, size_t size, std::vector<vk_stagi
+ 
+ // matmul
+ vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type type);
+-void ggml_vk_matmul(ggml_backend_vk_context * ctx, vk_context& subctx, vk_pipeline& pipeline, vk_subbuffer&& a, vk_subbuffer&& b, vk_subbuffer&& d, vk_subbuffer&& split_k_buffer, uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d, uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d, uint32_t split_k, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3, uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes);
++void ggml_vk_matmul(ggml_backend_vk_context * ctx, vk_context& subctx, vk_pipeline& pipeline, vk_subbuffer&& a, vk_subbuffer&& b, vk_subbuffer&& d, vk_subbuffer&& split_k_buffer, uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d, uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d, uint32_t split_k, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3, uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes, vk_subbuffer&& bias = {}, bool bias_enabled = false);
+ bool ggml_vk_dim01_contiguous(const ggml_tensor * tensor);
+ vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src, const ggml_tensor * dst, ggml_type to);
+ vk_pipeline ggml_vk_get_quantize_pipeline(ggml_backend_vk_context * ctx, ggml_type type);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 1ef00477..a88e8a89 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -13,6 +13,10 @@ struct vk_mat_mat_push_constants {
+     uint32_t k_split;
+     uint32_t ne02; uint32_t ne12; uint32_t broadcast2; uint32_t broadcast3;
+     uint32_t padded_N;
++    // Non-zero only for a mul_mm dispatch carrying the fused ADD bias. The
++    // shader declares it only in the MM_BIAS variant, but an unused tail of a
++    // push constant range is legal, so the other mul_mm variants ignore it.
++    uint32_t bias_enabled;
+ };
+ 
+ struct vk_mat_vec_push_constants {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index d28318bd..46f159ea 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1066,6 +1066,8 @@ struct vk_device_struct {
+     bool disable_fusion;
+     // A/B switch for the encoder NORM+MUL+ADD fusion (GGML_VK_DISABLE_ENCODER_FUSION)
+     bool disable_encoder_fusion;
++    // A/B switch for the mul_mm MUL_MAT+ADD bias fusion (GGML_VK_DISABLE_MM_BIAS_FUSION)
++    bool disable_mm_bias_fusion;
+     std::atomic<bool> fusion_stats_enabled {false};
+     std::mutex fusion_mutex;
+     std::map<std::string, uint64_t> fusion_counts;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 0c225354..faa26bf3 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3258,7 +3258,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                              const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc,
+                              uint32_t rsgs = 0) {
+             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
+-            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc,
++            // The subgroup mul_mm shader declares one more binding than the
++            // coopmat/cm2/mmq variants: the optional fused-ADD bias. The
++            // MUL_MAT_ID shader already uses binding 3 for the ids, so only
++            // the non-ID pipelines get the extra descriptor.
++            const uint32_t param_count = key.mul_mat_id ? pc : pc + 1;
++            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, param_count,
+                 [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); },
+                 false, rsgs > 0, rsgs);
+         };
+@@ -3268,7 +3273,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
+             if (!tc.empty()) {
+                 spec_fn_t qs = [&, type_a=key.type_a](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec_quant(wt, a, (uint32_t)type_a); };
+-                create_mm_pipelines(key, tc, name, len, data, pc_size, pc, qs, false, rsgs > 0, rsgs);
++                const uint32_t param_count = key.mul_mat_id ? pc : pc + 1;
++                create_mm_pipelines(key, tc, name, len, data, pc_size, param_count, qs, false, rsgs > 0, rsgs);
+             }
+         };
+ #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+@@ -3489,7 +3495,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         auto tc_bf16_id_filtered = filter_tc(tc_bf16_fb, GGML_TYPE_BF16, true);
+         spec_fn_t bf16_spec = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); };
+         if (!tc_bf16_filtered.empty()) {
+-            create_mm_pipelines({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_bf16_filtered, "matmul_bf16", matmul_bf16_fp32_len, matmul_bf16_fp32_data, sizeof(vk_mat_mat_push_constants), 3, bf16_spec);
++            create_mm_pipelines({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_bf16_filtered, "matmul_bf16", matmul_bf16_fp32_len, matmul_bf16_fp32_data, sizeof(vk_mat_mat_push_constants), 4, bf16_spec);  // mul_mm.comp declares the bias binding (3)
+         }
+         if (!tc_bf16_id_filtered.empty()) {
+             create_mm_pipelines({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_bf16_id_filtered, "matmul_id_bf16", matmul_id_bf16_fp32_len, matmul_id_bf16_fp32_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, bf16_spec);
+@@ -5713,6 +5719,8 @@ vk_device ggml_vk_get_device(size_t idx) {
+ 
+         device->disable_encoder_fusion = getenv("GGML_VK_DISABLE_ENCODER_FUSION") != nullptr;
+ 
++        device->disable_mm_bias_fusion = getenv("GGML_VK_DISABLE_MM_BIAS_FUSION") != nullptr;
++
+         device->disable_descriptor_reuse = getenv("GGML_VK_DISABLE_DESCRIPTOR_REUSE") != nullptr;
+ 
+         device->add_rms_fusion = device->subgroup_arithmetic &&
+@@ -6762,7 +6770,8 @@ void ggml_vk_matmul(
+         uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d,
+         uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
+         uint32_t split_k, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3,
+-        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes) {
++        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes,
++        vk_subbuffer&& bias, bool bias_enabled) {
+         VK_LOG_DEBUG("ggml_vk_matmul(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), split_k: (" << (split_k_buffer.buffer != nullptr ? split_k_buffer.buffer->buffer : VK_NULL_HANDLE) << ", " << split_k_buffer.offset << ", " << split_k_buffer.size << "), m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", split_k: " << split_k << ", batch: " << batch << ", ne02: " << ne02 << ", ne12: " << ne12 << ", broadcast2: " << broadcast2 << ", broadcast3: " << broadcast3 << ", padded_n: " << padded_n << ")");
+     if (split_k == 1) {
+         // a small tile can still produce more workgroups than the device allows on the n axis:
+@@ -6786,8 +6795,15 @@ void ggml_vk_matmul(
+             while (base_work_group_z < batch) {
+                 uint32_t groups_z = std::min(batch - base_work_group_z, ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
+ 
+-                const vk_mat_mat_push_constants pc = { m, n_chunk, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, uint32_t(padded_n - n_base) };
+-                ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_chunk, d_chunk }, pc, { m, n_chunk, groups_z });
++                const vk_mat_mat_push_constants pc = { m, n_chunk, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, uint32_t(padded_n - n_base), bias_enabled ? 1u : 0u };
++                if (pipeline->parameter_count == 4) {
++                    // Binding 3 is only read when the flag is set; otherwise
++                    // bind an input buffer rather than one the dispatch writes.
++                    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_chunk, d_chunk, bias_enabled ? bias : a }, pc, { m, n_chunk, groups_z });
++                } else {
++                    GGML_ASSERT(!bias_enabled);
++                    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_chunk, d_chunk }, pc, { m, n_chunk, groups_z });
++                }
+                 base_work_group_z += groups_z;
+             }
+         }
+@@ -6810,9 +6826,14 @@ void ggml_vk_matmul(
+     while (base_work_group_z < batch) {
+         uint32_t groups_z = std::min(batch - base_work_group_z, ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
+ 
+-        const vk_mat_mat_push_constants pc1 = { m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k_split, ne02, ne12, broadcast2, broadcast3, padded_n };
++        GGML_ASSERT(!bias_enabled); // each split would add the bias to its partial
++        const vk_mat_mat_push_constants pc1 = { m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k_split, ne02, ne12, broadcast2, broadcast3, padded_n, 0u };
+         // Make sure enough workgroups get assigned for split k to work
+-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, split_k_buffer }, pc1, { (CEIL_DIV(m, pipeline->wg_denoms[0]) * pipeline->wg_denoms[0]) * split_k, n, groups_z });
++        if (pipeline->parameter_count == 4) {
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, split_k_buffer, a }, pc1, { (CEIL_DIV(m, pipeline->wg_denoms[0]) * pipeline->wg_denoms[0]) * split_k, n, groups_z });
++        } else {
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, split_k_buffer }, pc1, { (CEIL_DIV(m, pipeline->wg_denoms[0]) * pipeline->wg_denoms[0]) * split_k, n, groups_z });
++        }
+         base_work_group_z += groups_z;
+     }
+     ggml_vk_sync_buffers(ctx, subctx);
+@@ -7180,7 +7201,7 @@ static ggml_type ggml_vk_mul_mat_b_type(
+     return f16_type;
+ }
+ 
+-static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k) {
++static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k, const ggml_tensor * bias = nullptr) {
+     VK_LOG_DEBUG("ggml_vk_mul_mat_q_f16((" << src0 << ", name=" << src0->name << ", type=" << ggml_type_name(src0->type) << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
+     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << ggml_type_name(src1->type) << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
+     std::cerr << "), (" << dst << ", name=" << dst->name << ", type=" << ggml_type_name(dst->type) << ", ne0=" << dst->ne[0] << ", ne1=" << dst->ne[1] << ", ne2=" << dst->ne[2] << ", ne3=" << dst->ne[3] << ", nb0=" << dst->nb[0] << ", nb1=" << dst->nb[1] << ", nb2=" << dst->nb[2] << ", nb3=" << dst->nb[3];
+@@ -7224,6 +7245,14 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+         src1_uma = d_Qy != nullptr;
+     }
+ 
++    // When fused, dst is the ADD output and only serves as the storage target;
++    // the precision request belongs to the MUL_MAT node that feeds it.
++    const ggml_tensor * acc_src = dst;
++    if (bias != nullptr) {
++        acc_src = dst->src[0] == bias ? dst->src[1] : dst->src[0];
++        GGML_ASSERT(acc_src->op == GGML_OP_MUL_MAT);
++    }
++
+     const bool x_non_contig = (ctx->device->coopmat2 && src0->type == GGML_TYPE_F32) ||
+                               !ggml_vk_dim01_contiguous(src0);
+     // If src0 is BF16, try to use a BF16 x BF16 multiply
+@@ -7231,26 +7260,26 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+ 
+     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
+     const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
+-                                src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
++                                src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(acc_src);
+     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
+     const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
+ 
+     const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
+-                                        ggml_prec_get_acc(dst), false, can_quantize_y, prefer_f16_b);
++                                        ggml_prec_get_acc(acc_src), false, can_quantize_y, prefer_f16_b);
+ 
+     const bool quantize_y       = y_kernel_type == GGML_TYPE_Q8_1;
+     const bool y_f32_kernel     = y_kernel_type == GGML_TYPE_F32;
+     const bool y_needs_reformat = !quantize_y && (!ggml_vk_dim01_contiguous(src1) || y_kernel_type != src1->type);
+ 
+     const std::vector<vk_matmul_pipeline_pair>* mmp_map =
+-        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, y_kernel_type, ggml_prec_get_acc(dst));
++        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, y_kernel_type, ggml_prec_get_acc(acc_src));
+ 
+     const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig;
+     const bool qy_needs_dequant = y_needs_reformat;
+ 
+     if (qx_needs_dequant) {
+         // dequant src0 to f16
+-        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, f16_type, y_kernel_type, ggml_prec_get_acc(dst));
++        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, f16_type, y_kernel_type, ggml_prec_get_acc(acc_src));
+     }
+ 
+     GGML_ASSERT(mmp_map != nullptr);
+@@ -7271,7 +7300,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+     const uint64_t y_ne = padded_n * ne10 * ne12 * ne13;
+     const uint64_t d_ne = ggml_nelements(dst);
+ 
+-    const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline);
++    const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k || bias != nullptr, pipeline);
+ 
+     const uint64_t qx_sz = ggml_type_size(src0->type) * x_ne / ggml_blck_size(src0->type);
+     const uint64_t qy_sz = ggml_type_size(src1->type) * y_ne / ggml_blck_size(src1->type);
+@@ -7436,6 +7465,10 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+         : (uint64_t)src1->nb[1];
+ 
+     // compute
++    vk_subbuffer d_bias {};
++    if (bias != nullptr) {
++        d_bias = ggml_vk_tensor_subbuffer(ctx, bias);
++    }
+     ggml_vk_matmul(
+         ctx, subctx, pipeline,
+         { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
+@@ -7443,7 +7476,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+         ne01, ne11, ne10,
+         ne10, ne10, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
+         split_k, ne12*ne13, ne02, ne12, r2, r3, padded_n,
+-        b_col_bytes, (uint64_t)dst->nb[1]
++        b_col_bytes, (uint64_t)dst->nb[1], std::move(d_bias), bias != nullptr
+     );  // NOLINT
+ 
+     if (x_non_contig || qx_needs_dequant) {
+@@ -8215,7 +8248,16 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || ggml_is_quantized(src0->type))) {
+         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
+     } else {
+-        ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false);
++        // A fused MUL_MAT + ADD writes the ADD output and adds the bias in the
++        // mul_mm store loop (see mm_bias_ok).
++        const ggml_tensor * bias = nullptr;
++        ggml_tensor * out = dst;
++        if (ctx->num_additional_fused_ops > 0 && dst->op == GGML_OP_MUL_MAT) {
++            const ggml_tensor * add = cgraph->nodes[node_idx + 1];
++            bias = add->src[0] == dst ? add->src[1] : add->src[0];
++            out = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
++        }
++        ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, out, false, bias);
+     }
+ }
+ 
+@@ -14766,9 +14808,88 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+         }
+     }
+ 
++    // mul_mm bias epilogue: a 1-D f32 bias over the output rows, broadcast over
++    // the columns and batches. The shader only reads it in the subgroup
++    // mul_mm variants, and split-k is disabled for a fused dispatch.
++    auto const &mm_bias_ok = [&](const ggml_tensor *mul, const ggml_tensor *add, const ggml_tensor *bias) {
++        if (ctx->device->disable_mm_bias_fusion) {
++            return false;
++        }
++        if (ctx->device->coopmat_support || ctx->device->coopmat2 || ctx->device->integer_dot_product) {
++            return false;
++        }
++        if (add->src[0] != mul && add->src[1] != mul) {
++            return false;
++        }
++        if (!ggml_are_same_shape(mul, add)) {
++            return false;
++        }
++        if (mul->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
++            return false;
++        }
++        // The fused dispatch goes straight to mul_mm, so refuse anything the
++        // unfused chain would have sent to a mat-vec kernel instead. Requiring
++        // an F32 RHS keeps the dispatch on the plain mul_mm path, and the
++        // swapped-input path (M == 1, N > mul_mat_vec_max_cols) has no bias
++        // epilogue: its fallback can request a copy pipeline that does not
++        // exist for the RHS type.
++        const ggml_tensor * mm_src0 = mul->src[0];
++        const ggml_tensor * mm_src1 = mul->src[1];
++        if (mm_src1->type != GGML_TYPE_F32) {
++            return false;
++        }
++        if ((mm_src0->type == GGML_TYPE_F32 || mm_src0->type == GGML_TYPE_F16) &&
++            mul->ne[0] == 1 && mul->ne[1] > mul_mat_vec_max_cols &&
++            mm_src0->ne[2] == 1 && mm_src0->ne[3] == 1 &&
++            mm_src1->ne[2] == 1 && mm_src1->ne[3] == 1 &&
++            ggml_is_contiguous(mm_src0) && ggml_is_contiguous(mm_src1) && ggml_is_contiguous(mul) &&
++            get_misalign_bytes(ctx, mm_src0) == 0 && get_misalign_bytes(ctx, mm_src1) == 0 && get_misalign_bytes(ctx, mul) == 0) {
++            return false;
++        }
++        if (bias->ne[0] != mul->ne[0] || bias->ne[1] != 1 || bias->ne[2] != 1 || bias->ne[3] != 1) {
++            return false;
++        }
++        if (!ggml_is_contiguous(bias) || !ggml_is_contiguous(mul) || !ggml_is_contiguous(add)) {
++            return false;
++        }
++        if (get_misalign_bytes(ctx, bias) != 0 || get_misalign_bytes(ctx, add) != 0) {
++            return false;
++        }
++        // One dispatch reads the mat-mul inputs and the bias while writing the
++        // ADD output, so none of them may share memory with it.
++        auto const &overlaps = [&](const ggml_tensor * t) {
++            if (t->buffer != add->buffer) {
++                return false;
++            }
++            if (t->data == nullptr || add->data == nullptr) {
++                return true;
++            }
++            const char * a0 = (const char *) add->data;
++            const char * t0 = (const char *) t->data;
++            return t0 < a0 + ggml_nbytes(add) && a0 < t0 + ggml_nbytes(t);
++        };
++        if (overlaps(bias) || overlaps(mul->src[0]) || overlaps(mul->src[1])) {
++            return false;
++        }
++        if (ggml_vk_can_use_fwht(ctx, mul->src[1], mul)) {
++            return false;
++        }
++        // The M-splitting path views the output in slices; the bias would have
++        // to be sliced with it. Leave that case to the separate ADD for now.
++        if (ggml_nbytes(mul->src[0]) > ctx->device->properties.limits.maxStorageBufferRange) {
++            return false;
++        }
++        return true;
++    };
++
+     auto const &mm_add_ok = [&](const ggml_tensor *mul, const ggml_tensor *add) {
+         const ggml_tensor *bias = add->src[0] == mul ? add->src[1] : add->src[0];
+ 
++        // n above the mat-vec kernel's column limit takes the mul_mm path
++        if (mul->op == GGML_OP_MUL_MAT && mul->ne[1] > mul_mat_vec_max_cols) {
++            return mm_bias_ok(mul, add, bias);
++        }
++
+         // mat-vec only
+         if (ggml_nrows(mul) != 1) {
+             return false;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+index 19d37870..8a131049 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+@@ -122,6 +122,14 @@ layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
+ layout (binding = 1) readonly buffer B_SCALAR {B_TYPE_SCALAR data_b_scalar[];};
+ layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
+ 
++// Optional bias epilogue (MUL_MAT + ADD). The binding is declared for the
++// subgroup mul_mm variants, and the store loop below reads it only when the
++// dispatch sets p.bias_enabled. MUL_MAT_ID already uses binding 3 for the ids,
++// and the coopmat store paths have their own layout, so both are excluded.
++#if !defined(MUL_MAT_ID) && !defined(COOPMAT)
++layout (binding = 3) readonly buffer BIAS {float data_bias[];};
++#endif
++
+ #ifdef MUL_MAT_ID
+ layout (binding = 3) readonly buffer IDS {int data_ids[];};
+ layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+@@ -155,6 +163,12 @@ layout (push_constant) uniform parameter
+     uint ne12;
+     uint broadcast2;
+     uint broadcast3;
++    // Kept field-for-field with vk_mat_mat_push_constants: the host puts
++    // padded_N here, so omitting it would shift bias_enabled down by 4 bytes.
++    uint padded_N;
++#if !defined(COOPMAT)
++    uint bias_enabled;
++#endif
+ #endif
+ } p;
+ 
+@@ -519,11 +533,25 @@ void main() {
+                         data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
+                     }
+ #else
++                    float v0 = float(sums[sums_idx].x);
++                    float v1 = float(sums[sums_idx].y);
++                    // The bias is ne0 (== p.M) long and is broadcast over the
++                    // columns (tokens) and the batches, so it is indexed by the
++                    // output row only. Split-k never enables this: each split
++                    // would add the bias to its partial.
++                    if (p.bias_enabled != 0) {
++                        if (dr_warp + 2 * cr < p.M) {
++                            v0 += data_bias[dr_warp + 2 * cr];
++                        }
++                        if (dr_warp + 2 * cr + 1 < p.M) {
++                            v1 += data_bias[dr_warp + 2 * cr + 1];
++                        }
++                    }
+                     if (dr_warp + 2 * cr < p.M && dc_warp + cc < p.N) {
+-                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
++                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(v0);
+                     }
+                     if (dr_warp + 2 * cr + 1 < p.M && dc_warp + cc < p.N) {
+-                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
++                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(v1);
+                     }
+ #endif // MUL_MAT_ID
+                 }
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 15e0c30d..b2dbf9e8 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -8040,6 +8040,7 @@ enum mul_mat_add_mode {
+     MUL_MAT_ADD_RES_INPLACE, // res += mm
+     MUL_MAT_ADD_B_INPLACE,   // b += mm: the sum overwrites the mat-mul input (m == k)
+     MUL_MAT_ADD_MM_MM,       // mm2 + mm: the residual is itself a mat-mul output, so both operands are MUL_MAT
++    MUL_MAT_ADD_MM_BIAS1D,   // mm + a 1-D bias over the output rows, broadcast over the columns
+ };
+ 
+ static std::string var_to_str(mul_mat_add_mode mode) {
+@@ -8050,6 +8051,7 @@ static std::string var_to_str(mul_mat_add_mode mode) {
+         case MUL_MAT_ADD_RES_INPLACE: return "res+=mm";
+         case MUL_MAT_ADD_B_INPLACE:   return "b+=mm";
+         case MUL_MAT_ADD_MM_MM:       return "mm2+mm";
++        case MUL_MAT_ADD_MM_BIAS1D:   return "mm+bias1d";
+     }
+     return "unknown";
+ }
+@@ -8085,7 +8087,9 @@ struct test_mul_mat_add : public test_case {
+     ggml_tensor * build_graph(ggml_context * ctx) override {
+         ggml_tensor * a   = ggml_new_tensor_2d(ctx, type_a,        k, m);
+         ggml_tensor * b   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+-        ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, mode == MUL_MAT_ADD_ROW ? 1 : n);
++        ggml_tensor * res = mode == MUL_MAT_ADD_MM_BIAS1D
++            ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m)
++            : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, mode == MUL_MAT_ADD_ROW ? 1 : n);
+ 
+         ggml_tensor * mm  = ggml_mul_mat(ctx, a, b);
+         ggml_tensor * out = nullptr;
+@@ -8095,6 +8099,7 @@ struct test_mul_mat_add : public test_case {
+             case MUL_MAT_ADD_RES_MM:      out = ggml_add(ctx, res, mm);         break;
+             case MUL_MAT_ADD_RES_INPLACE: out = ggml_add_inplace(ctx, res, mm); break;
+             case MUL_MAT_ADD_B_INPLACE:   out = ggml_add_inplace(ctx, b, mm);   break;
++            case MUL_MAT_ADD_MM_BIAS1D:   out = ggml_add(ctx, mm, res);         break;
+             case MUL_MAT_ADD_MM_MM:
+                 {
+                     ggml_tensor * a2  = ggml_new_tensor_2d(ctx, type_a, k, m);
+@@ -12020,6 +12025,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // MUL_MAT + 1-D bias at n above mul_mat_vec_max_cols (8): n = 16 is already
++    // covered by the loop above, these add the mul_mm tile sizes.
++    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
++        for (int64_t n_mm : {16, 64, 512}) {
++            test_cases.emplace_back(new test_mul_mat_add(type_a, 1000, n_mm, 1024, MUL_MAT_ADD_MM_BIAS1D));
++        }
++    }
++
+     // BF16 matrices of few rows and a long K at small batch sizes (MMVF instead of MMF)
+     for (int n : {2, 3, 4, 5, 8}) {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  320, n, 10240, {1, 1}, {1, 1}));
+-- 
+2.56.1.windows.1
+

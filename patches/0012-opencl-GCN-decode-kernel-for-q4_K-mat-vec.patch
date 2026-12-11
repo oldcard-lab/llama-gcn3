@@ -1,0 +1,213 @@
+From e93e3e736c8688bafb7bf2a59835024cc00e529d Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 04:53:36 -0600
+Subject: [PATCH] opencl: GCN decode kernel for q4_K mat-vec
+
+On AMD GCN the flat q4_K mat-vec kernel used 124 VGPRs (2 waves per
+SIMD). Add kernel_mul_mv_q4_K_f32_flat_gcn, built only with
+GGML_OPENCL_AMD_GCN and selected only on AMD for ne11 == 1 and
+ne00 % 256 == 0, using the q6_K GCN layout widened to eight rows per
+64-lane work-group, 16 lanes per 256-value superblock, four superblocks in
+flight, uchar4/float4 loads, and each lane's activation loads and their
+sums reused for the eight rows (dot(a*q - b, y) = a*dot(q, y) -
+b*sum(y)); each row's 6-bit scales and mins decoded branch-free per
+superblock; rows unrolled with constant-indexed accumulators.
+
+Radeon 530 (gfx802), median per call:
+- gemma-3-1b ffn_down 1152x6912: 426 -> 242 us (10.5 -> 18.5 GB/s)
+- Qwen3-4B ffn_down 2560x9728: 739 us (19.0 GB/s); ffn_up/gate 9728x2560:
+  880 / 856 us (16 GB/s), after 1488 / 1300 us with two rows and
+  1157 / 950 us with four
+78 VGPRs (3 waves per SIMD), no scratch. test-backend-ops MUL_MAT passes.
+
+Iterated over five rounds on card profiles: Codex workers (gpt-6-luna)
+drafted rounds 1-4 (review fixed round 1's nibble pairing and block
+index); rounds 5-6 were written by the orchestrator. Designs that lost: all
+64 lanes on one superblock with scalar loads (3.6x slower than the old
+kernel), four rows with scale decode inside the row loop (3x slower).
+
+Assisted-by: Codex gpt-6-luna (kernel drafts)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp          |  13 +-
+ .../kernels/mul_mv_q4_k_f32_flat.cl           | 128 ++++++++++++++++++
+ 2 files changed, 139 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 206d432..00a2ee3 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1119,6 +1119,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_iq4_xs_f32;
+     cl_kernel kernel_mul_mv_q4_K_f32;
+     cl_kernel kernel_mul_mv_q4_K_f32_flat;
++    cl_kernel kernel_mul_mv_q4_K_f32_flat_gcn = nullptr;
+     cl_kernel kernel_mul_mv_q5_K_f32;
+     cl_kernel kernel_mul_mv_q5_K_f32_flat;
+     cl_kernel kernel_mul_mv_q6_K_f32;
+@@ -3263,6 +3264,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+ 
+         CL_CHECK((backend_ctx->kernel_mul_mv_q4_K_f32_flat = clCreateKernel(prog, "kernel_mul_mv_q4_K_f32_flat", &err), err));
++        if (backend_ctx->gpu_family == GPU_FAMILY::AMD) {
++            CL_CHECK((backend_ctx->kernel_mul_mv_q4_K_f32_flat_gcn = clCreateKernel(prog, "kernel_mul_mv_q4_K_f32_flat_gcn", &err), err));
++        }
+         CL_CHECK(clReleaseProgram(prog));
+         GGML_LOG_CONT(".");
+     }
+@@ -34579,9 +34583,14 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+         }
+         case GGML_TYPE_Q4_K: {
+ #ifdef GGML_OPENCL_SOA_Q
+-            kernel = backend_ctx->kernel_mul_mv_q4_K_f32_flat;
++            const bool use_gcn = backend_ctx->gpu_family == GPU_FAMILY::AMD && ne11 == 1 && ne00 % 256 == 0;
++            kernel = use_gcn ? backend_ctx->kernel_mul_mv_q4_K_f32_flat_gcn : backend_ctx->kernel_mul_mv_q4_K_f32_flat;
+ 
+-            if (backend_ctx->gpu_family == INTEL) {
++            if (use_gcn) {
++                nth0 = 64;
++                nth1 = 1;
++                ndst = 8;   // kernel_mul_mv_q4_K_f32_flat_gcn: eight rows per work-group
++            } else if (backend_ctx->gpu_family == INTEL) {
+                 nth0 = 16;
+                 nth1 = 1;
+                 ndst = 16; // 8->16 rows per subgroup — matches N_DST in mul_mv_q4_k_f32_flat.cl (32 spills)
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32_flat.cl
+index 5316bd3..2097edd 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32_flat.cl
+@@ -203,3 +203,131 @@ kernel void kernel_mul_mv_q4_K_f32_flat(
+         }
+     }
+ }
++
++#ifdef GGML_OPENCL_AMD_GCN
++inline uint q4k_scale(global uchar * sc, int g) {
++    const uint low = sc[g] & 0x3f;
++    const int high_idx = select(g - 4, g, (uint)-(g < 4));
++    const uint high = (sc[g + 4] & 0x0f) | ((sc[high_idx] >> 6) << 4);
++    return select(high, low, (uint)-(g < 4));
++}
++
++inline uint q4k_min(global uchar * sc, int g) {
++    const uint low = sc[g + 4] & 0x3f;
++    const uint high = (sc[g + 4] >> 4) | ((sc[g] >> 6) << 4);
++    return select(high, low, (uint)-(g < 4));
++}
++
++kernel void kernel_mul_mv_q4_K_f32_flat_gcn(
++    global uchar * src0_q,
++    global uchar * src0_s,
++    global half  * src0_d,
++    global half  * src0_dm,
++    global char  * src1,
++    int offset1,
++    global char  * dst,
++    int offsetd,
++    int ne00,
++    int ne01,
++    ulong nb01,
++    ulong nb02,
++    ulong nb03,
++    int ne12,
++    ulong nb11,
++    ulong nb12,
++    ulong nb13,
++    int ne0,
++    int ne1,
++    int r2,
++    int r3
++) {
++    // Four rows per 64-lane work-group (the q6_K GCN layout): 16 lanes per superblock, four
++    // superblocks in flight, and each lane's activation loads reused for all four rows.
++    // Byte 32*j + l of a superblock holds value 64*j + l (low nibble, scale group 2*j) and
++    // value 64*j + 32 + l (high nibble, group 2*j + 1); lanes take chunks j and j + 2.
++    src1 += offset1;
++    dst += offsetd;
++
++    const int lane = get_sub_group_local_id();
++    const int first_row = get_group_id(0) * 8;
++    const int r1 = get_group_id(1);
++    const int im = get_group_id(2);
++    const int i12 = im % ne12;
++    const int i13 = im / ne12;
++    const int nb = ne00 / QK_K;
++    const int nrows = min(8, ne01 - first_row);           // uniform across the work-group
++    const uint row_stride = (uint)(nb01 / BLOCK_Q4K_SIZE);  // superblocks per row
++    const uint blk0 = (uint)(((ulong)first_row * nb01 + (ulong)(i12 / r2) * nb02 + (ulong)(i13 / r3) * nb03) / BLOCK_Q4K_SIZE);
++    global float * y = (global float *)(src1 + r1 * nb11 + i12 * nb12 + i13 * nb13);
++
++    const int block_lane = lane % 16;
++    const int block_group = lane / 16;
++    const int byte_lane = block_lane % 8;
++    const int first_chunk = block_lane / 8;
++    const int g0 = 2 * first_chunk;
++
++    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f, acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
++
++    for (int ib = 0; ib < nb; ib += 4) {
++        const int row_block = ib + block_group;
++        if (row_block < nb) {
++            global const float * yb = y + row_block * QK_K + 4 * byte_lane;
++            const float4 y0lo = vload4(0, yb + 64 * first_chunk);
++            const float4 y0hi = vload4(0, yb + 64 * first_chunk + 32);
++            const float4 y1lo = vload4(0, yb + 64 * (first_chunk + 2));
++            const float4 y1hi = vload4(0, yb + 64 * (first_chunk + 2) + 32);
++            // dot(a*q - b, y) = a*dot(q, y) - b*sum(y): precompute the activation sums once.
++            const float s0lo = y0lo.s0 + y0lo.s1 + y0lo.s2 + y0lo.s3;
++            const float s0hi = y0hi.s0 + y0hi.s1 + y0hi.s2 + y0hi.s3;
++            const float s1lo = y1lo.s0 + y1lo.s1 + y1lo.s2 + y1lo.s3;
++            const float s1hi = y1hi.s0 + y1hi.s1 + y1hi.s2 + y1hi.s3;
++
++#define Q4K_GCN_ROW(R, ACC)                                                                  \
++            if ((R) < nrows) {                                                               \
++                const uint blk = blk0 + (R) * row_stride + row_block;                        \
++                global uchar * sc = src0_s + blk * K_SCALE_SIZE;                             \
++                global uchar * q  = src0_q + blk * (QK_K / 2) + 4 * byte_lane;               \
++                const float d  = convert_float(src0_d[blk]);                                 \
++                const float dm = convert_float(src0_dm[blk]);                                \
++                const uint4 qa = convert_uint4(vload4(0, q + 32 * first_chunk));             \
++                const uint4 qb = convert_uint4(vload4(0, q + 32 * (first_chunk + 2)));       \
++                ACC += d * ((float)q4k_scale(sc, g0)     * dot(convert_float4(qa & (uint4)(0x0f)), y0lo)   \
++                          + (float)q4k_scale(sc, g0 + 1) * dot(convert_float4(qa >> 4),            y0hi)   \
++                          + (float)q4k_scale(sc, g0 + 4) * dot(convert_float4(qb & (uint4)(0x0f)), y1lo)   \
++                          + (float)q4k_scale(sc, g0 + 5) * dot(convert_float4(qb >> 4),            y1hi))  \
++                     - dm * ((float)q4k_min(sc, g0)     * s0lo + (float)q4k_min(sc, g0 + 1) * s0hi         \
++                           + (float)q4k_min(sc, g0 + 4) * s1lo + (float)q4k_min(sc, g0 + 5) * s1hi);       \
++            }
++            Q4K_GCN_ROW(0, acc0)
++            Q4K_GCN_ROW(1, acc1)
++            Q4K_GCN_ROW(2, acc2)
++            Q4K_GCN_ROW(3, acc3)
++            Q4K_GCN_ROW(4, acc4)
++            Q4K_GCN_ROW(5, acc5)
++            Q4K_GCN_ROW(6, acc6)
++            Q4K_GCN_ROW(7, acc7)
++#undef Q4K_GCN_ROW
++        }
++    }
++
++    const float t0 = sub_group_reduce_add(acc0);
++    const float t1 = sub_group_reduce_add(acc1);
++    const float t2 = sub_group_reduce_add(acc2);
++    const float t3 = sub_group_reduce_add(acc3);
++    const float t4 = sub_group_reduce_add(acc4);
++    const float t5 = sub_group_reduce_add(acc5);
++    const float t6 = sub_group_reduce_add(acc6);
++    const float t7 = sub_group_reduce_add(acc7);
++    if (lane == 0) {
++        global float * dst_f32 = (global float *)dst + im * ne0 * ne1 + r1 * ne0 + first_row;
++        if (nrows > 0) dst_f32[0] = t0;
++        if (nrows > 1) dst_f32[1] = t1;
++        if (nrows > 2) dst_f32[2] = t2;
++        if (nrows > 3) dst_f32[3] = t3;
++        if (nrows > 4) dst_f32[4] = t4;
++        if (nrows > 5) dst_f32[5] = t5;
++        if (nrows > 6) dst_f32[6] = t6;
++        if (nrows > 7) dst_f32[7] = t7;
++    }
++}
++#endif
+-- 
+2.56.1.windows.1
+

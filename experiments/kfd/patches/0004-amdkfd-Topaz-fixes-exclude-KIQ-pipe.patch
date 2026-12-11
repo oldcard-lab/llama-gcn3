@@ -1,0 +1,203 @@
+From a61c2da8b2125f76648332dfe255cbc2512fab92 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 19:45:22 -0600
+Subject: [PATCH 4/4] amdkfd Topaz: fixes (exclude KIQ pipe,
+ register_process error, compute-only in PQM, forced VMID TLB flush, rls skip)
+
+
+Assisted-by: GLM-5.3 via OpenCode Go (drafts)
+Assisted-by: SubQ Savant 1.4 (code)
+Assisted-by: Codex gpt-6.2-astra (review)
+Assisted-by: AGY gemini-4-neon-high (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c    | 32 ++++++++++------
+ drivers/gpu/drm/amd/amdkfd/kfd_chardev.c      | 10 +++--
+ .../drm/amd/amdkfd/kfd_device_queue_manager.c | 16 ++++++++
+ .../amd/amdkfd/kfd_process_queue_manager.c    | 37 ++++++++++++++++++-
+ drivers/gpu/drm/amd/amdkfd/kfd_topology.c     | 12 ++++++
+ 5 files changed, 91 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c
+index 0118563..1728eac 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c
+@@ -216,29 +216,39 @@ void amdgpu_amdkfd_device_init(struct amdgpu_device *adev)
+ 		/*
+ 		 * Experimental Topaz bring-up: amdgpu selects its KIQ from a
+ 		 * clear bit and never marks that bit in mec_bitmap, so the
+-		 * complement above can hand the KIQ slot to KFD. On this
+-		 * one-MEC part the KIQ is inside the first MEC and KFD's
+-		 * NO_HWS allocator would eventually overwrite it (Codex
+-		 * review finding 1).
++		 * complement above can hand KFD the queues that share the
++		 * KIQ's pipe. Reserving the single KIQ bit is not enough:
++		 * KFD's start_nocpsch() -> init_interrupts() rewrites the
++		 * whole CPC_INT_CNTL of every pipe it uses, which would
++		 * clobber the interrupt enables amdgpu manages for the
++		 * KIQ's pipe. Exclude the entire KIQ pipe so KFD's allocator
++		 * and init_interrupts() never touch it (Codex review
++		 * findings 1 and 5).
+ 		 */
+ 		if (amdgpu_kfd_topaz_enabled(adev)) {
+ 			if (adev->gfx.mec.num_mec == 1 &&
+ 			    adev->gfx.kiq[0].ring.me) {
+ 				struct amdgpu_ring *kiq_ring =
+ 							&adev->gfx.kiq[0].ring;
+-				int kiq_bit =
++				int pipe_base_bit =
+ 					(kiq_ring->me - 1) *
+ 					 adev->gfx.mec.num_pipe_per_mec *
+ 					 adev->gfx.mec.num_queue_per_pipe +
+ 					kiq_ring->pipe *
+-					 adev->gfx.mec.num_queue_per_pipe +
+-					kiq_ring->queue;
+-
+-				clear_bit(kiq_bit, gpu_resources.cp_queue_bitmap);
++					 adev->gfx.mec.num_queue_per_pipe;
++				int q;
++
++				for (q = 0;
++				     q < adev->gfx.mec.num_queue_per_pipe;
++				     q++)
++					clear_bit(pipe_base_bit + q,
++						  gpu_resources.cp_queue_bitmap);
+ 				dev_info(adev->dev,
+-					 "KFD Topaz: reserved amdgpu KIQ MEC%u pipe%u queue%u (bit %d)\n",
++					 "KFD Topaz: reserved whole amdgpu KIQ MEC%u pipe%u (bits %d..%d)\n",
+ 					 kiq_ring->me, kiq_ring->pipe,
+-					 kiq_ring->queue, kiq_bit);
++					 pipe_base_bit,
++					 pipe_base_bit +
++					 adev->gfx.mec.num_queue_per_pipe - 1);
+ 			}
+ 			dev_info(adev->dev,
+ 				 "KFD Topaz: final cp queue bitmap: %*pb\n",
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_chardev.c b/drivers/gpu/drm/amd/amdkfd/kfd_chardev.c
+index 3911546..b67e4e7 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_chardev.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_chardev.c
+@@ -353,9 +353,13 @@ static int kfd_ioctl_create_queue(struct file *filep, struct kfd_process *p,
+ 	}
+ 
+ 	/*
+-	 * Experimental Topaz runs NO_HWS, whose queue allocation has no
+-	 * SDMA path: an SDMA queue would load with an unallocated hardware
+-	 * tuple. Allow compute PM4/AQL queues only.
++	 * Experimental Topaz supports compute PM4/AQL queues only. PQM
++	 * enforces the same rule, so the CRIU restore path (which enters
++	 * pqm_create_queue() directly) is covered as well; rejecting here
++	 * additionally avoids doorbell and buffer allocation first.
++	 * Ordinary and XGMI SDMA do have allocator branches under
++	 * NO_HWS; the restriction is the experiment's scope, not a
++	 * missing SDMA path.
+ 	 */
+ 	if (amdgpu_kfd_topaz_enabled(dev->adev) &&
+ 	    (q_properties.type == KFD_QUEUE_TYPE_SDMA ||
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c b/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c
+index 60a7423..82cee63 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c
+@@ -589,6 +589,22 @@ static int allocate_vmid(struct device_queue_manager *dqm,
+ 	dqm->dev->kfd2kgd->set_vm_context_page_table_base(dqm->dev->adev,
+ 			qpd->vmid,
+ 			qpd->page_table_base);
++
++	if (amdgpu_kfd_topaz_enabled(dqm->dev->adev)) {
++		/*
++		 * Experimental Topaz: kfd_flush_tlb() below goes through
++		 * amdgpu_vm_flush_compute_tlb(), which returns early when
++		 * the VM's page-table sequence is unchanged, so the
++		 * invalidation can be skipped exactly when a reused VMID
++		 * needs it. Force a hardware invalidation of the new VMID
++		 * through the GMC flush: it targets the VMID directly and
++		 * cannot be skipped, and it runs after the page-table base
++		 * is (re)programmed above.
++		 */
++		amdgpu_gmc_flush_gpu_tlb(dqm->dev->adev, qpd->vmid,
++					 AMDGPU_GFXHUB(0), TLB_FLUSH_LEGACY);
++	}
++
+ 	/* invalidate the VM context after pasid and vmid mapping is set up */
+ 	kfd_flush_tlb(qpd_to_pdd(qpd), TLB_FLUSH_LEGACY);
+ 
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_process_queue_manager.c b/drivers/gpu/drm/amd/amdkfd/kfd_process_queue_manager.c
+index f5d2847..3c252fe 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_process_queue_manager.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_process_queue_manager.c
+@@ -341,6 +341,24 @@ int pqm_create_queue(struct process_queue_manager *pqm,
+ 		return -1;
+ 	}
+ 
++	/*
++	 * Experimental Topaz supports compute PM4/AQL queues only. The
++	 * CREATE_QUEUE ioctl checks this too, but privileged CRIU restore
++	 * calls pqm_create_queue() directly with the queue type copied
++	 * from the checkpoint, so enforce the rule here to cover both
++	 * entry points. Ordinary and XGMI SDMA do have allocator branches
++	 * under NO_HWS; this is a scope limit of the experiment, not a
++	 * missing SDMA path.
++	 */
++	if (amdgpu_kfd_topaz_enabled(dev->adev) &&
++	    (type == KFD_QUEUE_TYPE_SDMA ||
++	     type == KFD_QUEUE_TYPE_SDMA_XGMI ||
++	     type == KFD_QUEUE_TYPE_SDMA_BY_ENG_ID)) {
++		pr_err("Topaz experiment: queue type %d rejected; compute PM4/AQL only\n",
++			type);
++		return -EINVAL;
++	}
++
+ 	/*
+ 	 * for debug process, verify that it is within the static queues limit
+ 	 * currently limit is set to half of the total avail HQD slots
+@@ -364,8 +382,23 @@ int pqm_create_queue(struct process_queue_manager *pqm,
+ 
+ 	/* Register process if this is the first queue */
+ 	if (list_empty(&pdd->qpd.queues_list) &&
+-	    list_empty(&pdd->qpd.priv_queue_list))
+-		dev->dqm->ops.register_process(dev->dqm, &pdd->qpd);
++	    list_empty(&pdd->qpd.priv_queue_list)) {
++		retval = dev->dqm->ops.register_process(dev->dqm, &pdd->qpd);
++		/*
++		 * Experimental Topaz: register_process() can fail (e.g.
++		 * -ENOMEM) before it records the process or sets
++		 * qpd->page_table_base. Stock NO_HWS drops that error, and
++		 * allocate_vmid() would later program a zero page-table
++		 * base for this fresh PDD; fail the creation before any
++		 * VMID allocation instead. Stock behaviour is kept on all
++		 * other ASICs.
++		 */
++		if (amdgpu_kfd_topaz_enabled(dev->adev) && retval) {
++			pr_err("failed to register process with device queue manager %d\n",
++				retval);
++			goto err_allocate_pqn;
++		}
++	}
+ 
+ 	/* Allocate proc_ctx_bo only if MES is enabled and this is the first queue */
+ 	if (!pdd->proc_ctx_cpu_ptr && dev->kfd->shared_resources.enable_mes) {
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_topology.c b/drivers/gpu/drm/amd/amdkfd/kfd_topology.c
+index 2fb24a1..6921a95 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_topology.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_topology.c
+@@ -2425,6 +2425,18 @@ int kfd_debugfs_rls_by_device(struct seq_file *m, void *data)
+ 			continue;
+ 		}
+ 
++		/*
++		 * Experimental Topaz runs NO_HWS and never calls
++		 * pm_init(), so the packet manager and its mutex are
++		 * uninitialized; pm_debugfs_runlist() would lock that
++		 * uninitialized mutex. Report the node and skip it.
++		 */
++		if (amdgpu_kfd_topaz_enabled(dev->gpu->adev)) {
++			seq_printf(m, "Node %u, gpu_id %x: no runlist (Topaz NO_HWS)\n",
++				   i++, dev->gpu->id);
++			continue;
++		}
++
+ 		seq_printf(m, "Node %u, gpu_id %x:\n", i++, dev->gpu->id);
+ 		r = pm_debugfs_runlist(m, &dev->gpu->dqm->packet_mgr);
+ 		if (r)
+-- 
+2.56.1.windows.1

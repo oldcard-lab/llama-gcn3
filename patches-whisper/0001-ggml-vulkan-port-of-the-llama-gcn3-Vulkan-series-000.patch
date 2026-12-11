@@ -1,0 +1,1827 @@
+From 0b268354ac09097a924de430f8d7ff84a0c55df9 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 13:16:59 -0600
+Subject: [PATCH] ggml-vulkan: port of the llama-gcn3 Vulkan series 0001-0004
+ and 0007-0010
+
+Assisted-by: SubQ Savant 1.4 (code)
+Assisted-by: Codex gpt-6.2-astra (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp  |  28 +-
+ ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp     |  53 +-
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h     |   7 +-
+ ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp    |   6 +-
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |   4 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  47 +-
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 922 ++++++++++++++++--
+ .../ggml-vulkan/vulkan-shaders/mul_mm.comp    |  30 +-
+ ggml/src/ggml-vulkan/vulkan-shaders/norm.comp |  15 +-
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   1 +
+ 10 files changed, 1019 insertions(+), 94 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index 778d012b..824cd7bf 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -104,6 +104,9 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
+         vk::MemoryHostPointerPropertiesEXT host_pointer_props;
+         try {
+             host_pointer_props = device->device.getMemoryHostPointerPropertiesEXT(vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT, import_ptr);
++        } catch (vk::DeviceLostError &) {
++            ggml_vk_abort_device_lost(device, "getMemoryHostPointerPropertiesEXT");
++            throw;
+         } catch (vk::SystemError& e) {
+             GGML_LOG_WARN("ggml_vulkan: Failed getMemoryHostPointerPropertiesEXT (%s)\n", e.what());
+             device->device.destroyBuffer(buf->buffer);
+@@ -141,6 +144,9 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
+             import_info.pHostPointer = import_ptr;
+             import_info.setPNext(&mem_flags_info);
+             buf->device_memory = device->device.allocateMemory({ size, memory_type_idx, &import_info });
++        } catch (vk::DeviceLostError &) {
++            ggml_vk_abort_device_lost(device, "allocateMemory(import host pointer)");
++            throw;
+         } catch (const vk::SystemError& e) {
+         }
+     } else {
+@@ -161,12 +167,16 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
+                     buf->memory_property_flags = mem_props.memoryTypes[*mtype_it].propertyFlags;
+                     done = true;
+                     break;
+-                } catch (const vk::SystemError& e) {
++                } catch (vk::DeviceLostError &) {
++                    // a lost device is not a memory type to retry
++                    ggml_vk_abort_device_lost(device, "allocateMemory");
++                    throw;
++                } catch (const vk::SystemError&) {
+                     // loop and retry
+-                    // during last attempt throw the exception
++                    // during last attempt rethrow the exception (bare throw keeps its dynamic type)
+                     if (it + 1 == req_flags_list.end() && mtype_it + 1 == memory_type_indices.end()) {
+                         device->device.destroyBuffer(buf->buffer);
+-                        throw e;
++                        throw;
+                     }
+                 }
+             }
+@@ -213,7 +223,7 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
+     } catch (const vk::SystemError& e) {
+         std::cerr << "ggml_vulkan: Memory allocation of size " << size << " failed." << std::endl;
+         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
+-        throw e;
++        throw;
+     }
+ }
+ 
+@@ -250,7 +260,7 @@ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
+     } catch (const vk::SystemError& e) {
+         std::cerr << "ggml_vulkan: Device memory allocation of size " << size << " failed." << std::endl;
+         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
+-        throw e;
++        throw;
+     }
+ 
+     return buf;
+@@ -307,6 +317,9 @@ void * ggml_vk_host_malloc(size_t size) {
+         buf = ggml_vk_create_buffer(dev0, size,
+             {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+              vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
++    } catch (vk::DeviceLostError &) {
++        ggml_vk_abort_device_lost(dev0, "host_malloc create_buffer");
++        throw;
+     } catch (vk::SystemError&) {
+         return nullptr;
+     }
+@@ -422,7 +435,7 @@ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
+     }
+ 
+     ggml_vk_submit(subctx, device->fence);
+-    VK_CHECK(device->device.waitForFences({ device->fence }, true, UINT64_MAX), "vk_submit_sync waitForFences", device);
++    ggml_vk_wait_fence(device, device->fence, "vk_submit_sync waitForFences");
+     device->device.resetFences({ device->fence });
+     ggml_vk_queue_command_pools_cleanup(device);
+ 
+@@ -1079,6 +1092,9 @@ vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t si
+     vk_buffer buf {};
+     try {
+         buf = ggml_vk_create_buffer(device, size, { property_flags }, ptr);
++    } catch (vk::DeviceLostError &) {
++        ggml_vk_abort_device_lost(device, "buffer_from_host_ptr create_buffer");
++        throw;
+     } catch (vk::SystemError& e) {
+         GGML_LOG_WARN("ggml_vulkan: Failed ggml_vk_create_buffer (%s)\n", e.what());
+     }
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+index 322be993..49899cc3 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+@@ -192,7 +192,26 @@ static bool ggml_vk_comm_bridge_release(ggml_backend_vk_comm_context * comm, uin
+     const size_t n = comm->devs.size();
+     std::fill(sent.begin(), sent.end(), false);
+     size_t left = n;
+-    for (const auto t0 = clock::now();;) {
++    // The round (this call) has one deadline from GGML_VK_WAIT_TIMEOUT_MS (0 = none), checked with
++    // stop on every pass, during the initial spin too; each semaphore wait is capped at
++    // min(100 ms, remaining) so stop is still noticed.
++    const uint32_t timeout_ms = comm->devs[0].ctx->device->wait_timeout_ms;
++    const auto t0 = clock::now();
++    const auto deadline = t0 + std::chrono::milliseconds(timeout_ms);
++    const auto check_round = [&](clock::time_point now) -> int64_t {  // ns left (INT64_MAX when unbounded); aborts past the deadline
++        if (timeout_ms == 0) {
++            return INT64_MAX;
++        }
++        const int64_t left_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
++        if (left_ns <= 0) {
++            GGML_LOG_ERROR("ggml_vulkan: all-reduce bridge round %llu wait exceeded GGML_VK_WAIT_TIMEOUT_MS=%u ms "
++                           "(the GPU or driver may be wedged); set GGML_VK_WAIT_TIMEOUT_MS=0 to wait forever\n",
++                           (unsigned long long) r, timeout_ms);
++            GGML_ABORT("Vulkan wait timeout in all-reduce bridge after %u ms", timeout_ms);
++        }
++        return left_ns;
++    };
++    for (;;) {
+         size_t pending = n;
+         for (size_t i = 0; i < n; i++) {
+             if (sent[i]) {
+@@ -217,13 +236,30 @@ static bool ggml_vk_comm_bridge_release(ggml_backend_vk_comm_context * comm, uin
+         if (left == 0) {
+             return true;
+         }
+-        if (clock::now() - t0 < comm->spin) {
++        if (comm->stop.load()) {
++            return false;
++        }
++        // One clock read per spin pass, shared by the deadline check and the spin cutoff.
++        const auto now = clock::now();
++        check_round(now);
++        if (now - t0 < comm->spin) {
+             YIELD();
+             continue;
+         }
+         const vk_comm_device &      p = comm->devs[pending];
+         const vk::SemaphoreWaitInfo wi{ {}, 1, &p.bridge.done, &r };
+-        while (p.ctx->device->device.waitSemaphores(wi, 100'000'000) != vk::Result::eSuccess) {
++        for (;;) {
++            const uint64_t slice_ns = std::min<uint64_t>(100'000'000, (uint64_t) check_round(clock::now()));
++            const vk::Result res = p.ctx->device->device.waitSemaphores(wi, slice_ns);
++            if (res == vk::Result::eSuccess) {
++                break;
++            }
++            if (res != vk::Result::eTimeout) {
++                if (res == vk::Result::eErrorDeviceLost) {
++                    ggml_vk_print_device_lost_info(p.ctx->device);
++                }
++                GGML_ABORT("ggml_vulkan: all-reduce bridge waitSemaphores failed: %s", vk::to_string(res).c_str());
++            }
+             if (comm->stop.load()) {
+                 return false;
+             }
+@@ -243,6 +279,10 @@ static void ggml_vk_comm_bridge_thread(ggml_backend_vk_comm_context * comm) {
+                 return;
+             }
+         }
++    } catch (const vk::DeviceLostError & e) {
++        // the exception does not say which peer's call failed, and the fault query is only valid on
++        // the lost device, so no per-device query here
++        GGML_ABORT("ggml_vulkan: all-reduce bridge device lost (one of %zu devices): %s", comm->devs.size(), e.what());
+     } catch (const vk::SystemError & e) {
+         GGML_ABORT("ggml_vulkan: all-reduce bridge failed: %s", e.what());
+     }
+@@ -325,7 +365,7 @@ static void ggml_vk_comm_sfd_enable_submit_thread(const vk_device & dev) {
+     si.setPNext(&tsi);
+     dev->compute_queue->handle->submit(si, fence);
+     dev->device.signalSemaphore({ sem, 1 });
+-    VK_CHECK(dev->device.waitForFences({ fence }, true, UINT64_MAX), "ggml_vk_comm_sfd_enable_submit_thread", dev);
++    ggml_vk_wait_fence(dev, fence, "ggml_vk_comm_sfd_enable_submit_thread");
+     dev->device.destroyFence(fence);
+     dev->device.destroySemaphore(sem);
+ }
+@@ -497,6 +537,11 @@ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends) {
+         } else {
+             ggml_vk_comm_bridge_init(comm);
+         }
++    } catch (const vk::DeviceLostError & e) {
++        // the exception does not say which device failed, and the fault query is only valid on the
++        // lost device, so no per-device query here
++        GGML_ABORT("ggml_vulkan: device lost during all-reduce semaphore initialization (one of %zu devices): %s",
++                   comm->devs.size(), e.what());
+     } catch (const vk::SystemError & e) {
+         GGML_LOG_WARN("ggml_vulkan: semaphore initialization failed: %s, using generic all-reduce\n", e.what());
+         ggml_backend_vk_comm_free(comm);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 4941d47a..c16309fe 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -24,6 +24,8 @@ void ggml_vk_instance_init();
+ void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx);
+ int ggml_vk_get_device_count();
+ void ggml_vk_get_device_description(int device, char * description, size_t description_size);
++uint64_t ggml_vk_wait_timeout_ns(const vk_device & device);
++void ggml_vk_wait_fence(const vk_device & device, vk::Fence fence, const char * what);
+ bool ggml_vk_instance_layer_settings_available();
+ bool ggml_vk_instance_portability_enumeration_ext_available(const std::vector<vk::ExtensionProperties>& instance_extensions);
+ bool ggml_vk_instance_debug_utils_ext_available(const std::vector<vk::ExtensionProperties> & instance_extensions);
+@@ -101,7 +103,7 @@ void deferred_memset(void * dst, uint32_t val, size_t size, std::vector<vk_stagi
+ 
+ // matmul
+ vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type type);
+-void ggml_vk_matmul(ggml_backend_vk_context * ctx, vk_context& subctx, vk_pipeline& pipeline, vk_subbuffer&& a, vk_subbuffer&& b, vk_subbuffer&& d, vk_subbuffer&& split_k_buffer, uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d, uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d, uint32_t split_k, uint32_t stream_k_groups, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3, uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes);
++void ggml_vk_matmul(ggml_backend_vk_context * ctx, vk_context& subctx, vk_pipeline& pipeline, vk_subbuffer&& a, vk_subbuffer&& b, vk_subbuffer&& d, vk_subbuffer&& split_k_buffer, uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d, uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d, uint32_t split_k, uint32_t stream_k_groups, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3, uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes, vk_subbuffer&& bias = {}, bool bias_enabled = false);
+ bool ggml_vk_dim01_contiguous(const ggml_tensor * tensor);
+ vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src, const ggml_tensor * dst, ggml_type to);
+ vk_pipeline ggml_vk_get_quantize_pipeline(ggml_backend_vk_context * ctx, ggml_type type);
+@@ -164,7 +166,7 @@ void ggml_vk_repeat_back(ggml_backend_vk_context * ctx, vk_context& subctx, cons
+ void ggml_vk_cpy(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst);
+ void ggml_vk_set_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+ void ggml_vk_silu_back(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+-void ggml_vk_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst);
++void ggml_vk_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
+ void ggml_vk_group_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst);
+ uint32_t ggml_vk_rms_partials_size(ggml_backend_vk_context * ctx, const ggml_tensor *node);
+ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, float * op_params);
+@@ -280,6 +282,7 @@ void ggml_vk_print_device_fault_info(const vk_device& device);
+ uint64_t ggml_vk_get_node_flops(const ggml_tensor * node);
+ void ggml_vk_print_node_list(const ggml_cgraph * cgraph, int start, int end);
+ void ggml_vk_print_device_lost_info(const vk_device& device);
++void ggml_vk_abort_device_lost(const vk_device & device, const char * what);
+ size_t ggml_vk_tensor_buffer_offset(const ggml_backend_vk_context * ctx, const ggml_tensor * t);
+ size_t ggml_vk_descriptor_offset(size_t tensor_offset, size_t alignment, size_t type_size);
+ uint32_t ggml_vk_concat_unit_size(ggml_type type);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
+index ae80d0d8..d940348e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
+@@ -233,7 +233,7 @@ void ggml_vk_test_matmul(ggml_backend_vk_context * ctx, size_t m, size_t n, size
+ 
+     auto begin = std::chrono::high_resolution_clock::now();
+     ggml_vk_submit(subctx, ctx->fence);
+-    VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "ggml_vk_test_matmul waitForFences", ctx->device);
++    ggml_vk_wait_fence(ctx->device, ctx->fence, "ggml_vk_test_matmul waitForFences");
+     ctx->device->device.resetFences({ ctx->fence });
+     ggml_vk_queue_command_pools_cleanup(ctx->device);
+ 
+@@ -437,7 +437,7 @@ void ggml_vk_test_dequant(ggml_backend_vk_context * ctx, size_t ne, ggml_type qu
+     auto begin = std::chrono::high_resolution_clock::now();
+ 
+     ggml_vk_submit(subctx, ctx->fence);
+-    VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "ggml_vk_test_dequant waitForFences", ctx->device);
++    ggml_vk_wait_fence(ctx->device, ctx->fence, "ggml_vk_test_dequant waitForFences");
+     ctx->device->device.resetFences({ ctx->fence });
+     ggml_vk_queue_command_pools_cleanup(ctx->device);
+ 
+@@ -713,7 +713,7 @@ void ggml_vk_test_dequant_matmul(ggml_backend_vk_context * ctx, size_t m, size_t
+     auto begin = std::chrono::high_resolution_clock::now();
+ 
+     ggml_vk_submit(subctx, ctx->fence);
+-    VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "ggml_vk_test_dequant waitForFences", ctx->device);
++    ggml_vk_wait_fence(ctx->device, ctx->fence, "ggml_vk_test_dequant waitForFences");
+     ctx->device->device.resetFences({ ctx->fence });
+     ggml_vk_queue_command_pools_cleanup(ctx->device);
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index d3d2d0db..71473731 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -24,6 +24,10 @@ struct vk_mat_mat_push_constants {
+     uint32_t broadcast3_mp;
+     uint32_t div_Ls0;
+     uint32_t div_Ls1;
++    // Non-zero only for a mul_mm dispatch carrying the fused ADD bias. The
++    // shader declares it only in the subgroup mul_mm variant, but an unused
++    // tail of a push constant range is legal, so the coopmat variants ignore it.
++    uint32_t bias_enabled;
+ };
+ 
+ struct vk_mat_mat_stream_k_fixup_push_constants {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index be7d5bfb..8ff8c5cb 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -4,8 +4,8 @@
+ 
+ #include <vulkan/vulkan_core.h>
+ 
+-#if defined(GGML_VULKAN_RUN_TESTS) || defined(GGML_VULKAN_CHECK_RESULTS)
+ #include <chrono>
++#if defined(GGML_VULKAN_RUN_TESTS) || defined(GGML_VULKAN_CHECK_RESULTS)
+ #include "ggml-cpu.h"
+ #endif
+ 
+@@ -216,7 +216,13 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
+             ggml_vk_print_device_lost_info(dev);                    \
+             GGML_LOG_ERROR("ggml_vulkan: %s at %s:%d\n",            \
+                 #err, __FILE__, __LINE__);                          \
+-            throw;                                                  \
++            GGML_ABORT("Vulkan device lost");                       \
++        }                                                           \
++        if (err_ == vk::Result::eErrorDeviceLost) {                  \
++            ggml_vk_print_device_lost_info(dev);                    \
++            GGML_LOG_ERROR("ggml_vulkan: %s at %s:%d\n",            \
++                #err, __FILE__, __LINE__);                          \
++            GGML_ABORT("Vulkan device lost");                       \
+         }                                                           \
+         if (err_ != vk::Result::eSuccess) {                         \
+             GGML_LOG_ERROR("ggml_vulkan: %s error %s at %s:%d\n",   \
+@@ -599,6 +605,8 @@ static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { G
+ 
+ static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
+ 
++static constexpr std::initializer_list<ggml_op> norm_mul_add_pattern          { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD };
++
+ static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+ 
+ static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+@@ -785,6 +793,22 @@ struct vk_device_struct {
+     uint32_t partials_binding_alignment;
+     uint32_t max_nodes_per_submit;
+ 
++    // Spin-wait on fences instead of a blocking wait after small (decode-sized) graphs.
++    // Set by GGML_VK_SPIN_WAIT, GGML_VK_SPIN_MAX_US, GGML_VK_SPIN_STREAK_MS,
++    // GGML_VK_SPIN_REARM_MS, GGML_VK_SPIN_MAX_TOKENS, GGML_VK_SLEEP_POLL_MAX_MS. Immutable after device initialization: the
++    // per-graph eligibility and streak state lives on ggml_backend_vk_context,
++    // so one context cannot change another context's wait policy.
++    bool spin_wait {};
++    uint32_t spin_max_us {2000000};
++    uint32_t spin_streak_ms {20000};
++    uint32_t spin_rearm_ms {2000};
++    uint32_t spin_max_tokens {16};
++    uint32_t spin_sleep_us {50};
++    uint32_t sleep_poll_max_ms {60000};
++    // Timeout for blocking fence and timeline-semaphore waits, from
++    // GGML_VK_WAIT_TIMEOUT_MS. 0 disables the timeout (wait forever).
++    uint32_t wait_timeout_ms {120000};
++
+     bool shader_64b_indexing;
+ 
+     bool integer_dot_product;
+@@ -946,6 +970,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_set_rows_i32[2][GGML_TYPE_COUNT];
+     vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
+     vk_pipeline pipeline_norm_f32;
++    vk_pipeline pipeline_norm_mul_add_f32;
+     vk_pipeline pipeline_group_norm_f32;
+     // [src/dst 0=fp32,1=bf16][mul]
+     std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
+@@ -1096,6 +1121,10 @@ struct vk_device_struct {
+     ggml_backend_buffer_type buffer_type;
+ 
+     bool disable_fusion;
++    // A/B switch for the encoder NORM+MUL+ADD fusion (GGML_VK_DISABLE_ENCODER_FUSION)
++    bool disable_encoder_fusion;
++    // A/B switch for the mul_mm MUL_MAT+ADD bias fusion (GGML_VK_DISABLE_MM_BIAS_FUSION)
++    bool disable_mm_bias_fusion;
+     std::atomic<bool> fusion_stats_enabled {false};
+     std::mutex fusion_mutex;
+     std::map<std::string, uint64_t> fusion_counts;
+@@ -1357,6 +1386,18 @@ struct ggml_backend_vk_context {
+     vk::Fence fence, almost_ready_fence;
+     bool submit_pending {};
+     bool almost_ready_fence_pending {};
++    // Per-context spin-wait state: set by this context's graph_compute and read
++    // by this context's waits. Never shared through the cached vk_device.
++    bool spin_eligible {};
++    // Eligibility of the outstanding graph submissions, captured when they are
++    // queued and consumed by the wait that covers them.
++    bool spin_wait_graph {};
++    bool spin_wait_eligible {};  // all of them eligible: the wait may poll
++    bool spin_wait_any {};       // any of them eligible: the wait refreshes the re-arm stamp
++    bool spin_streak_active {};
++    std::chrono::steady_clock::time_point spin_streak_start {};
++    // End of the previous eligible graph's wait, for the re-arm gap.
++    std::chrono::steady_clock::time_point spin_last_eligible {};
+     // Set before op_add and unset after op_rms_norm to indicate that the add should
+     // write partial sums to accumulate the square of the vector components
+     bool do_add_rms_partials_offset_calculation;
+@@ -1410,6 +1451,8 @@ struct ggml_backend_vk_context {
+     bool fused_topk_qsa {};
+     bool fused_hc_post_gate {};
+     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
++    // NORM + MUL + ADD (LayerNorm affine) fused into one dispatch
++    bool fused_norm_mul_add {};
+ 
+     // for GGML_VK_PERF_LOGGER
+     std::unique_ptr<vk_perf_logger> perf_logger;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index f0b5442b..7bffa4ad 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,5 +1,11 @@
+ #include "ggml-vulkan-common.h"
+ 
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <thread>
++#include <cstdlib>
++
+ #define GGML_COMMON_DECL_CPP
+ #define GGML_COMMON_IMPL_CPP
+ #include "ggml-common.h"
+@@ -348,32 +354,135 @@ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context *
+     return range;
+ }
+ 
+-void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+-    // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
+-    // during this wait.
+-    if (ctx->almost_ready_fence_pending) {
+-        VK_CHECK(ctx->device->device.waitForFences({ ctx->almost_ready_fence }, true, UINT64_MAX), "almost_ready_fence", ctx->device);
+-        ctx->device->device.resetFences({ ctx->almost_ready_fence });
+-        ctx->almost_ready_fence_pending = false;
++// Spin-wait on fences instead of sleeping in the driver's blocking wait. On an AMD GCN GPU
++// (Radeon 530, RADV) a thread asleep in waitForFences lets the CPU enter a deep idle state while
++// the GPU works; waking it cost ~14 ms per decode token in the OpenCL backend, and polling the
++// fence doubled decode speed here. Only single-token decode graphs spin: spinning during prompt
++// processing slowed it by 31-49% in the OpenCL measurements. The spin is also limited to the first
++// GGML_VK_SPIN_STREAK_MS of continuous decode, because the busy core heats the shared laptop
++// cooler and sustained spinning made decode slower after ~25 s.
++//
++// GGML_VK_SPIN_WAIT      0 off, 1 on (default 1 on AMD GCN, 0 elsewhere)
++// GGML_VK_SPIN_MAX_US    per-wait spin cap, then the fallback below (default 2000000; 0 = no cap)
++// GGML_VK_SPIN_STREAK_MS spin only in the first N ms of continuous decode (default 20000; 0 = no limit)
++// GGML_VK_SPIN_REARM_MS  a gap longer than this after an eligible graph's wait completes
++//                        starts a new streak (default 2000)
++// GGML_VK_SPIN_SLEEP_US  after the streak (or the per-wait cap), poll with this sleep
++//                        between checks instead of blocking (default 50 on Linux; 0 = blocking
++//                        wait, the Windows default: MSVC rounds sub-millisecond sleeps up to 1 ms)
++// GGML_VK_WAIT_TIMEOUT_MS cap on a blocking fence or timeline-semaphore wait; on expiry the
++//                        process aborts so a supervisor restarts it (default 120000; 0 = wait forever)
++static int ggml_vk_env_int(const char * name, int def, int lo, int hi) {
++    const char * s = getenv(name);
++    if (s == nullptr || *s == '\0') {
++        return def;
++    }
++    char * end = nullptr;
++    errno = 0;
++    const long v = strtol(s, &end, 10);
++    if (errno != 0 || end == s || *end != '\0' || v < lo || v > hi) {
++        // Reject rather than clamp: a clamped 0 would silently mean "no cap",
++        // so e.g. SPIN_MAX_US=-1 must not turn into unlimited polling.
++        GGML_LOG_WARN("ggml_vulkan: ignoring invalid %s='%s' (expected %d..%d)\n", name, s, lo, hi);
++        return def;
++    }
++    return (int) v;
++}
++
++// Timeout for blocking fence and timeline-semaphore waits, in nanoseconds.
++// GGML_VK_WAIT_TIMEOUT_MS == 0 means wait forever (UINT64_MAX).
++uint64_t ggml_vk_wait_timeout_ns(const vk_device & device) {
++    return device->wait_timeout_ms == 0 ? UINT64_MAX : (uint64_t) device->wait_timeout_ms * 1000000ULL;
++}
++
++// A wait that never completes means the GPU or driver is wedged. End the process so
++// a supervisor (systemd Restart=on-failure) can start a fresh server.
++static void ggml_vk_abort_wait_timeout(const vk_device & device, const char * what) {
++    GGML_LOG_ERROR("ggml_vulkan: %s wait exceeded GGML_VK_WAIT_TIMEOUT_MS=%u ms (the GPU or driver may be wedged); "
++                   "set GGML_VK_WAIT_TIMEOUT_MS=0 to wait forever or a larger value to wait longer\n",
++                   what, device->wait_timeout_ms);
++    GGML_ABORT("Vulkan wait timeout in %s after %u ms", what, device->wait_timeout_ms);
++}
++
++void ggml_vk_abort_device_lost(const vk_device & device, const char * what) {
++    ggml_vk_print_device_lost_info(device);
++    GGML_LOG_ERROR("ggml_vulkan: device lost during %s at %s:%d\n", what, __FILE__, __LINE__);
++    GGML_ABORT("Vulkan device lost during %s", what);
++}
++
++// Blocking fence wait with an explicit timeout in nanoseconds (UINT64_MAX waits forever).
++// On timeout or device lost the process aborts; other errors still throw.
++void ggml_vk_wait_fence_ns(const vk_device & device, vk::Fence fence, uint64_t timeout_ns, const char * what) {
++    vk::Result result = vk::Result::eSuccess;
++    try {
++        result = device->device.waitForFences({ fence }, true, timeout_ns);
++    } catch (vk::DeviceLostError &) {
++        ggml_vk_abort_device_lost(device, what);
++        throw;
++    }
++    if (result == vk::Result::eTimeout) {
++        ggml_vk_abort_wait_timeout(device, what);
++    }
++    if (result == vk::Result::eErrorDeviceLost) {
++        ggml_vk_abort_device_lost(device, what);
++    }
++    if (result != vk::Result::eSuccess) {
++        GGML_LOG_ERROR("ggml_vulkan: error %s from waitForFences(%s) at %s:%d\n", to_string(result).c_str(), what, __FILE__, __LINE__);
++        throw vk::SystemError(vk::make_error_code(result), "ggml_vulkan: waitForFences");
++    }
++}
++
++void ggml_vk_wait_fence(const vk_device & device, vk::Fence fence, const char * what) {
++    ggml_vk_wait_fence_ns(device, fence, ggml_vk_wait_timeout_ns(device), what);
++}
++
++static void ggml_vk_wait_semaphore_ns(vk_device & device, vk::Semaphore sem, uint64_t value, uint64_t timeout_ns, const char * what) {
++    vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, sem, value};
++    vk::Result result = vk::Result::eSuccess;
++    try {
++        result = device->device.waitSemaphores(swi, timeout_ns);
++    } catch (vk::DeviceLostError &) {
++        ggml_vk_abort_device_lost(device, what);
++        throw;
++    }
++    if (result == vk::Result::eTimeout) {
++        ggml_vk_abort_wait_timeout(device, what);
++    }
++    if (result == vk::Result::eErrorDeviceLost) {
++        ggml_vk_abort_device_lost(device, what);
+     }
++    if (result != vk::Result::eSuccess) {
++        GGML_LOG_ERROR("ggml_vulkan: error %s from waitSemaphores(%s) at %s:%d\n", to_string(result).c_str(), what, __FILE__, __LINE__);
++        throw vk::SystemError(vk::make_error_code(result), "ggml_vulkan: waitSemaphores");
++    }
++}
+ 
+-    // Spin (w/pause) waiting for the graph to finish executing.
+-    vk::Result result;
++// Poll a fence with getFenceStatus until it is ready or the deadline elapses.
++// Returns true if the fence is ready. bounded == false means no time limit.
++static bool ggml_vk_poll_fence(vk_device& device, vk::Fence fence, std::chrono::steady_clock::time_point deadline, bool bounded, const char * what) {
+     for (;;) {
++        vk::Result result;
+         try {
+-            result = ctx->device->device.getFenceStatus(ctx->fence);
++            result = device->device.getFenceStatus(fence);
+         } catch (vk::DeviceLostError &) {
+-            ggml_vk_print_device_lost_info(ctx->device);
+-            GGML_LOG_ERROR("ggml_vulkan: getFenceStatus at %s:%d\n", __FILE__, __LINE__);
++            ggml_vk_abort_device_lost(device, what);
+             throw;
+         }
+         if (result == vk::Result::eSuccess) {
+-            break;
++            return true;
++        }
++        if (result == vk::Result::eErrorDeviceLost) {
++            ggml_vk_abort_device_lost(device, what);
+         }
+         if (result != vk::Result::eNotReady) {
+-            GGML_LOG_ERROR("ggml_vulkan: error %s at %s:%d\n", to_string(result).c_str(), __FILE__, __LINE__);
++            GGML_LOG_ERROR("ggml_vulkan: error %s from getFenceStatus(%s) at %s:%d\n", to_string(result).c_str(), what, __FILE__, __LINE__);
+             throw vk::SystemError(vk::make_error_code(result), "ggml_vulkan: getFenceStatus");
+         }
++        // Check the clock against the absolute deadline between pause batches, so a
++        // deschedule right before this poll cannot spin past the cutoff.
++        if (bounded && std::chrono::steady_clock::now() >= deadline) {
++            return false;
++        }
+         for (uint32_t i = 0; i < 100; ++i) {
+             YIELD();
+             YIELD();
+@@ -387,7 +496,238 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+             YIELD();
+         }
+     }
++}
++
++// Past the spin streak, poll the fence with short sleeps instead of a blocking wait: the
++// blocking wait's wake-up latency halves decode on this GPU, while a sleep between polls lets
++// the core idle (measured on a Radeon 530 laptop, tg1024 Qwen3-4B: busy spin 8.8 t/s at a
++// 90 C CPU package, blocking wait 4.9 t/s at 80 C).
++// Bounded by the caller's deadline (GGML_VK_SLEEP_POLL_MAX_MS, shared by one wait's fences, and
++// never past the GPU deadline): a stuck fence must not wake the CPU forever. Returns true when
++// the fence is ready, false when the bound expired (the caller decides between the blocking
++// wait and the GPU-deadline abort, and logs the fallback once).
++// One warning per process, as in the original patch series.
++static void ggml_vk_log_sleep_poll_timeout(const char * what, uint32_t max_ms) {
++    static std::atomic<bool> logged {false};
++    if (!logged.exchange(true)) {
++        GGML_LOG_WARN("ggml_vulkan: %s not signalled after %u ms of sleep-polling, falling back to a blocking wait\n", what, max_ms);
++    }
++}
++static bool ggml_vk_sleep_poll_fence(vk_device& device, vk::Fence fence, uint32_t sleep_us,
++        std::chrono::steady_clock::time_point deadline, const char * what) {
++    for (;;) {
++        vk::Result result;
++        try {
++            result = device->device.getFenceStatus(fence);
++        } catch (vk::DeviceLostError &) {
++            ggml_vk_abort_device_lost(device, what);
++            throw;
++        }
++        if (result == vk::Result::eSuccess) {
++            return true;
++        }
++        if (result == vk::Result::eErrorDeviceLost) {
++            ggml_vk_abort_device_lost(device, what);
++        }
++        if (result != vk::Result::eNotReady) {
++            GGML_LOG_ERROR("ggml_vulkan: error %s from getFenceStatus(%s) at %s:%d\n", to_string(result).c_str(), what, __FILE__, __LINE__);
++            throw vk::SystemError(vk::make_error_code(result), "ggml_vulkan: getFenceStatus");
++        }
++        if (std::chrono::steady_clock::now() >= deadline) {
++            return false;
++        }
++        std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
++    }
++}
++
++// Called by graph_compute with the graph's token count (0 = no matrix multiply: no spin).
++// Graphs of up to spin_max_tokens tokens (decode, batched decode, speculative verification)
++// are eligible; prompt batches are not.
++// The gap that re-arms a streak is measured from the previous eligible graph's completion,
++// so a slow token cannot renew the streak while the GPU stays busy.
++static void ggml_vk_spin_note_graph(ggml_backend_vk_context * ctx, int64_t tokens) {
++    ctx->spin_eligible = ctx->device->spin_wait && tokens > 0 && tokens <= (int64_t) ctx->device->spin_max_tokens;
++    if (!ctx->spin_eligible) {
++        return;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    // Outstanding eligible graph work is not an idle gap (other pending submits, such as a
++    // recorded event, do not block a re-arm), and the first streak needs a real re-arm
++    // origin in spin_last_eligible.
++    const bool eligible_pending = ctx->spin_wait_graph && ctx->spin_wait_any;
++    if (!ctx->spin_streak_active ||
++        (!eligible_pending && now - ctx->spin_last_eligible > std::chrono::milliseconds(ctx->device->spin_rearm_ms))) {
++        ctx->spin_streak_active = true;
++        ctx->spin_streak_start = now;
++        ctx->spin_last_eligible = now;
++    }
++}
++
++// Bind the wait policy to the graph work being queued: a wait spins only when every
++// outstanding graph submission is eligible. The wait that covers them consumes it.
++// spin_wait_any records whether any of them was eligible: it keeps the re-arm stamp fresh
++// after a mixed prompt+decode wait that did not poll.
++static void ggml_vk_spin_note_submit(ggml_backend_vk_context * ctx) {
++    ctx->spin_wait_eligible = ctx->spin_wait_graph ? (ctx->spin_wait_eligible && ctx->spin_eligible) : ctx->spin_eligible;
++    ctx->spin_wait_any      = ctx->spin_wait_graph ? (ctx->spin_wait_any      || ctx->spin_eligible) : ctx->spin_eligible;
++    ctx->spin_wait_graph = true;
++}
++
++void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
++    using clock = std::chrono::steady_clock;
++    // One GPU deadline per synchronization call, shared by both fences. It is anchored from
++    // the first clock read this wait already takes (the spin decision) so an already-ready
++    // fence costs no extra read; paths without one anchor on first use.
++    const bool gpu_bounded = ctx->device->wait_timeout_ms != 0;
++    clock::time_point gpu_deadline{};
++    bool gpu_deadline_set = false;
++    const auto anchor_gpu_deadline = [&](clock::time_point now) {
++        if (gpu_bounded && !gpu_deadline_set) {
++            gpu_deadline = now + std::chrono::milliseconds(ctx->device->wait_timeout_ms);
++            gpu_deadline_set = true;
++        }
++    };
++    // Nanoseconds left to the GPU deadline (UINT64_MAX when unbounded); 0 means it has passed.
++    const auto gpu_remaining_ns = [&]() -> uint64_t {
++        if (!gpu_bounded) {
++            return UINT64_MAX;
++        }
++        const auto now = clock::now();
++        if (!gpu_deadline_set) {
++            anchor_gpu_deadline(now);
++            return ggml_vk_wait_timeout_ns(ctx->device);
++        }
++        const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(gpu_deadline - now).count();
++        return left <= 0 ? 0 : (uint64_t) left;
++    };
++    // Extra polling for this whole call, shared by both fences so one wait cannot poll
++    // for 2 * spin_max_us. The streak also bounds it, so a wait admitted just before the
++    // streak expires cannot keep polling past the cutoff. A zero spin_max_us means no cap.
++    // A single clock read makes this decision; none is taken when the spin-wait is off.
++    bool poll_allowed = false;
++    bool poll_bounded = false;
++    bool poll_at_gpu_deadline = false;
++    std::chrono::steady_clock::time_point poll_deadline{};
++    if (ctx->device->spin_wait && ctx->spin_wait_eligible) {
++        const auto now = std::chrono::steady_clock::now();
++        bool streak_ok = true;
++        uint64_t budget_us = ctx->device->spin_max_us;
++        if (ctx->device->spin_streak_ms != 0) {
++            const auto streak_end = ctx->spin_streak_start + std::chrono::milliseconds(ctx->device->spin_streak_ms);
++            const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(streak_end - now).count();
++            streak_ok = remaining > 0;
++            if (streak_ok) {
++                budget_us = budget_us == 0 ? (uint64_t) remaining : std::min<uint64_t>(budget_us, (uint64_t) remaining);
++            }
++        }
++        if (streak_ok) {
++            poll_allowed = true;
++            anchor_gpu_deadline(now);
++            if (budget_us != 0) {
++                // Bounded by spin_max_us (<= 60 s) or the streak remainder, so it fits int64 us.
++                // Never past the GPU deadline: a small GGML_VK_WAIT_TIMEOUT_MS also caps the spin.
++                poll_bounded = true;
++                poll_deadline = now + std::chrono::microseconds((int64_t) budget_us);
++                if (gpu_bounded) {
++                    poll_deadline = std::min(poll_deadline, gpu_deadline);
++                }
++            } else if (ctx->device->wait_timeout_ms != 0) {
++                // No spin budget (SPIN_MAX_US=0 and SPIN_STREAK_MS=0): the poll may run until the
++                // GPU wait timeout, and reaching it is a wedged GPU, not a spent budget.
++                poll_bounded = true;
++                poll_at_gpu_deadline = true;
++                poll_deadline = gpu_deadline;
++            }
++        }
++    }
++
++    // An eligible decode wait that may not busy-poll (streak or per-wait cap spent) sleep-polls.
++    const bool sleep_poll = ctx->device->spin_wait && ctx->spin_wait_eligible && ctx->device->spin_sleep_us != 0;
++
++    // The sleep-poll phase is bounded by both its own cap and the GPU deadline.
++    std::chrono::steady_clock::time_point sleep_deadline{};
++    bool sleep_deadline_set = false;
++    const auto sleep_poll_fence = [&](vk::Fence fence, const char * what) {
++        if (!sleep_deadline_set) {
++            const auto now = std::chrono::steady_clock::now();
++            anchor_gpu_deadline(now);
++            auto deadline = now + std::chrono::milliseconds(ctx->device->sleep_poll_max_ms);
++            if (gpu_bounded) {
++                // The sleep-poll phase never outlives the GPU deadline either.
++                deadline = std::min(deadline, gpu_deadline);
++            }
++            sleep_deadline = deadline;
++            sleep_deadline_set = true;
++        }
++        return ggml_vk_sleep_poll_fence(ctx->device, fence, ctx->device->spin_sleep_us, sleep_deadline, what);
++    };
++
++    // Poll one fence against the shared absolute deadline, then fall back to the
++    // sleep-poll or the blocking wait.
++    const auto wait_fence = [&](vk::Fence fence, const char * what) {
++        if (poll_allowed) {
++            if (ggml_vk_poll_fence(ctx->device, fence, poll_deadline, poll_bounded, what)) {
++                return;
++            }
++            // Reaching the GPU deadline is a wedged GPU; a spent spin budget falls through.
++            if (poll_at_gpu_deadline ||
++                (gpu_bounded && gpu_deadline_set && std::chrono::steady_clock::now() >= gpu_deadline)) {
++                ggml_vk_abort_wait_timeout(ctx->device, what);
++            }
++        }
++        if (sleep_poll) {
++            if (sleep_poll_fence(fence, what)) {
++                return;
++            }
++            if (gpu_bounded && gpu_deadline_set && std::chrono::steady_clock::now() >= gpu_deadline) {
++                ggml_vk_abort_wait_timeout(ctx->device, what);
++            }
++            ggml_vk_log_sleep_poll_timeout(what, ctx->device->sleep_poll_max_ms);
++        }
++        ggml_vk_wait_fence_ns(ctx->device, fence, gpu_remaining_ns(), what);
++    };
++
++    // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
++    // during this wait.
++    if (ctx->almost_ready_fence_pending) {
++        if (poll_allowed || sleep_poll) {
++            wait_fence(ctx->almost_ready_fence, "almost_ready_fence");
++        } else {
++            ggml_vk_wait_fence_ns(ctx->device, ctx->almost_ready_fence, gpu_remaining_ns(), "almost_ready_fence");
++        }
++        ctx->device->device.resetFences({ ctx->almost_ready_fence });
++        ctx->almost_ready_fence_pending = false;
++    }
++
++    // Spin (w/pause) waiting for the graph to finish executing. Without an allowed poll
++    // this keeps upstream's unconditional poll, now bounded by GGML_VK_WAIT_TIMEOUT_MS
++    // (0 keeps it unbounded); an allowed bounded poll blocks at its deadline instead of
++    // polling on.
++    if (poll_allowed || sleep_poll) {
++        wait_fence(ctx->fence, "fence");
++    } else {
++        if (gpu_bounded && !gpu_deadline_set) {
++            anchor_gpu_deadline(std::chrono::steady_clock::now());
++        }
++        const auto deadline = gpu_bounded ? gpu_deadline : std::chrono::steady_clock::time_point{};
++        if (!ggml_vk_poll_fence(ctx->device, ctx->fence, deadline, gpu_bounded, "fence")) {
++            ggml_vk_abort_wait_timeout(ctx->device, "fence");
++        }
++    }
+     ctx->device->device.resetFences({ ctx->fence });
++
++    // Consume the captured decision with the wait it governed: a later transfer-only
++    // synchronization reuses nothing, and the re-arm stamp below only counts when this
++    // wait covered eligible graph work.
++    const bool eligible_wait = ctx->spin_wait_any;
++    ctx->spin_wait_graph = false;
++    ctx->spin_wait_eligible = false;
++    ctx->spin_wait_any = false;
++    if (eligible_wait) {
++        // Completion time of this eligible graph, whether or not it spun: the next
++        // graph's re-arm gap is measured from here.
++        ctx->spin_last_eligible = std::chrono::steady_clock::now();
++    }
+ }
+ 
+ static bool ggml_vk_strip_decode_vector(const uint32_t * code, size_t word_count, std::vector<uint32_t> & out) {
+@@ -994,9 +1334,16 @@ void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
+ 
+     for (const auto& sequence : ctx->seqs) {
+         for (const auto& submission : sequence) {
+-            if (submission.ready) {
++            if (submission.ready && submission.ready->load(std::memory_order_acquire) < submission.ready_value) {
++                // Sync-FD import not published yet: spin, but not past GGML_VK_WAIT_TIMEOUT_MS.
++                const vk_device dev = ctx->p->q->handle->device.lock();
++                const uint32_t timeout_ms = dev ? dev->wait_timeout_ms : 0;
++                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+                 while (submission.ready->load(std::memory_order_acquire) < submission.ready_value) {
+                     YIELD();
++                    if (timeout_ms != 0 && std::chrono::steady_clock::now() >= deadline) {
++                        ggml_vk_abort_wait_timeout(dev, "sync-fd ready");
++                    }
+                 }
+             }
+             stage_flags.push_back({});
+@@ -1332,6 +1679,42 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+         result.block_rows = std::min(result.block_rows, 8u);
+     }
+ 
++    // The scalar FA shader keeps the whole O accumulator in registers:
++    // (Br / row_split) * (HSV / D_split) FLOAT_TYPE values per thread. On the fp32-storage
++    // variant (no fp16 support, or BF16 K/V which selects the fp32 shader) at Br 16,
++    // row_split 4 and D_split 8 that is HSV/2 floats per thread, i.e. 256 registers at
++    // HSV 512 - the entire GCN VGPR file, so the kernel spills to scratch memory and every
++    // KV block iteration re-reads and re-writes the whole accumulator. Measured on a
++    // Radeon 530 (GCN3, 6 CU, RADV, no fp16): hsk=hsv=512, nh=6, nr23=[8,1], kv=1024,
++    // nb=1024 - the 3072-workgroup prefill dispatch ran spill-bound long enough to trip
++    // the amdgpu compute-ring lockup timeout and the Vulkan device was lost
++    // (test-backend-ops -o FLASH_ATTN_EXT: 71 cases OK, then DeviceLost on this case).
++    // Cap Br like the Qualcomm case above: Br 8 halves the O accumulator to 128 registers
++    // at HSV 512. The condition is HSV, not HSK, because O scales with HSV only; HSK adds
++    // loop iterations and shared memory, which the shmem check above already guards.
++    // GGML_VK_GCN_FA_BR overrides the cap (block rows, default 8; 0 = no cap, upstream Br 16).
++    if (device->architecture == AMD_GCN && hsv > 256 &&
++        (!device->fp16 || k_type == GGML_TYPE_BF16)) {
++        // Valid overrides: 0 (no cap), or a multiple of row_split (4) up to 16. Anything else would
++        // break the row tiling (Br % row_split == 0), so it is rejected with a warning.
++        static const uint32_t gcn_fa_br_cap = []() -> uint32_t {
++            const char * env = getenv("GGML_VK_GCN_FA_BR");
++            if (env == nullptr || *env == '\0') {
++                return 8;
++            }
++            char * end = nullptr;
++            const long v = strtol(env, &end, 10);
++            if (*end != '\0' || !(v == 0 || v == 4 || v == 8 || v == 12 || v == 16)) {
++                GGML_LOG_WARN("ggml_vulkan: ignoring invalid GGML_VK_GCN_FA_BR='%s' (use 0, 4, 8, 12 or 16)\n", env);
++                return 8;
++            }
++            return (uint32_t) v;
++        }();
++        if (gcn_fa_br_cap > 0) {
++            result.block_rows = std::min(result.block_rows, gcn_fa_br_cap);
++        }
++    }
++
+     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
+     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
+     // This targets an occupancy of 4 subgroups per SIMD.
+@@ -2185,6 +2568,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                                 device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
+     const uint32_t cm1_sg = cm1_use_wave32 ? 32 : device->subgroup_size;
+ 
++    // AMD GCN on Mesa (no matrix cores, no integer dot product): the quantized mul_mm paths get three tiles,
++    // 32x16 (s, n <= 16), 32x32 (m, n 17..32) and the GCN 64x64 tile (l, n >= 33), instead of 32x32 and 64x64.
++    // The 32x32 tile computes 32 columns for any n, so a 9..16-token batch paid for unused columns; measured on a
++    // Radeon 530: +30..43% prompt speed at 9..16 tokens, unchanged elsewhere. GGML_VK_GCN_MEDIUM_TILE=0 turns it
++    // off (read once per device; do not change it inside a running process).
++    // No integer dot product: the _int_k warptiles would keep 32x32 while the shared s_mmq_wg_denoms become
++    // 32x16. Same driver predicate as the GCN warptile override below, so tile, denominators and selector agree.
++    const char * gcn_medium_tile_env = getenv("GGML_VK_GCN_MEDIUM_TILE");
++    const bool gcn_medium_tile = !device->coopmat_support && !device->coopmat2 &&
++                                 !device->integer_dot_product &&
++                                 device->architecture == AMD_GCN &&
++                                 device->driver_id != vk::DriverId::eAmdProprietary &&
++                                 !(gcn_medium_tile_env != nullptr && strcmp(gcn_medium_tile_env, "0") == 0);
++
+     vk_pipeline wait_pipeline;
+     CompileTask claimed_task {};
+     bool has_claimed_task = false;
+@@ -2300,6 +2697,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         if ((device->architecture == AMD_GCN) && (device->driver_id != vk::DriverId::eAmdProprietary)) {
+             m_warptile_mmq = m_warptile_mmq_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
+             m_warptile_mmqid = m_warptile_mmqid_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
++            if (gcn_medium_tile) {
++                // GCN: three tiles for the quantized mul_mm paths (tc_mmq and the
++                // MUL_MAT_ID tc_mmqid of the non-coopmat path).
++                //   s: 32x16, one wave64 per work-group, WNITER = 1, B shared memory halved.
++                //   m: the generic 32x32 tile this device uses as "small" without the change.
++                //   l: the GCN medium tile that used to sit in the m slot.
++                const std::vector<uint32_t> gcn_medium    = m_warptile_mmq;
++                const std::vector<uint32_t> gcn_medium_id = m_warptile_mmqid;
++                const std::vector<uint32_t> gcn_small     = s_warptile_mmq;
++                const std::vector<uint32_t> gcn_small_id  = s_warptile_mmqid;
++                s_warptile_mmq = s_warptile_mmq_int = s_warptile_mmqid = s_warptile_mmqid_int =
++                    { 64, 32, 16, 32, 32, 16, 2, 2, 2, 1, 64 };
++                m_warptile_mmq   = m_warptile_mmq_int   = gcn_small;
++                m_warptile_mmqid = m_warptile_mmqid_int = gcn_small_id;
++                l_warptile_mmq   = l_warptile_mmq_int   = gcn_medium;
++                l_warptile_mmqid = l_warptile_mmqid_int = gcn_medium_id;
++            }
+         } else if (device->vendor_id == VK_VENDOR_ID_AMD && device->coopmat_support && ggml_vk_amd_large_tile_supported(device)) {
+             // This is intentionally using tx_m values, slight performance increase
+             l_warptile = { 256, 128, 128, 16, mm_warp_8, 64, 2, tm_m, tn_m, tk_m, mm_warp_8 };
+@@ -2313,6 +2727,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         l_mmq_wg_denoms = l_wg_denoms = {128, 128, 1 };
+         m_mmq_wg_denoms = m_wg_denoms = { 64,  64, 1 };
+         s_mmq_wg_denoms = s_wg_denoms = { 32,  32, 1 };
++        if (gcn_medium_tile) {
++            // GCN: must match the three quant warptiles set above (the dispatcher
++            // divides the m/n extent by these, ggml-vulkan-common.h:292-293).
++            // tc_mmqid shares these denominators on the non-coopmat path.
++            s_mmq_wg_denoms = { 32, 16, 1 };
++            m_mmq_wg_denoms = { 32, 32, 1 };
++            l_mmq_wg_denoms = { 64, 64, 1 };
++        }
+         l_align = 128;
+         m_align =  64;
+         s_align =  32;
+@@ -2336,6 +2758,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
+             ggml_type t = (ggml_type)i;
++            // GCN: the three quant tiles include the large slot, which the AMD
++            // init disabled for every type because GCN has no coopmat. Enable it
++            // only for the quantized types (tc_mm keeps its two float entries:
++            // F32/F16/BF16 are excluded). The shared-memory checks below can
++            // still turn it off again.
++            if (gcn_medium_tile && t != GGML_TYPE_F32 && t != GGML_TYPE_F16 && t != GGML_TYPE_BF16) {
++                device->mul_mat_l[i] = true;
++                device->mul_mat_id_l[i] = true;
++            }
+             // Disable medium and large matrix multiplication if not enough shared memory is available
+             // Check mmq warptiles as the largest configuration
+             // Throw an error if not enough for any matrix multiplication is available
+@@ -3161,7 +3592,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                              const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc,
+                              uint32_t rsgs = 0) {
+             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
+-            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc,
++            // The subgroup mul_mm shader declares one more binding than the
++            // coopmat/cm2/mmq variants: the optional fused-ADD bias. The
++            // MUL_MAT_ID shader already uses binding 3 for the ids and 4 for
++            // the row map, so only the non-ID pipelines get the extra
++            // descriptor. create_mm_pipelines itself adds the Stream-K scratch
++            // binding for non-ID pipelines, so the bias lands after it.
++            const uint32_t param_count = key.mul_mat_id ? pc : pc + 1;
++            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, param_count,
+                 [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); },
+                 false, rsgs > 0, rsgs);
+         };
+@@ -3171,7 +3609,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
+             if (!tc.empty()) {
+                 spec_fn_t qs = [&, type_a=key.type_a](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec_quant(wt, a, (uint32_t)type_a); };
+-                create_mm_pipelines(key, tc, name, len, data, pc_size, pc, qs, false, rsgs > 0, rsgs);
++                const uint32_t param_count = key.mul_mat_id ? pc : pc + 1;
++                create_mm_pipelines(key, tc, name, len, data, pc_size, param_count, qs, false, rsgs > 0, rsgs);
+             }
+         };
+ #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+@@ -3186,7 +3625,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                     spec.push_back(ggml_vk_mmq_use_sudot(device) ? 1u : 0u);
+                     return spec;
+                 };
+-                create_mm_pipelines(key, tc, name, len, data, pc_size, pc, mmq_spec, false, rsgs > 0, rsgs, false);
++                create_mm_pipelines(key, tc, name, len, data, pc_size, key.mul_mat_id ? pc : pc + 1, mmq_spec, false, rsgs > 0, rsgs, false);
+             }
+         };
+ #endif
+@@ -3406,7 +3845,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         auto tc_bf16_id_filtered = filter_tc(tc_bf16_fb, GGML_TYPE_BF16, true);
+         spec_fn_t bf16_spec = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); };
+         if (!tc_bf16_filtered.empty()) {
+-            create_mm_pipelines({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_bf16_filtered, "matmul_bf16", matmul_bf16_fp32_len, matmul_bf16_fp32_data, sizeof(vk_mat_mat_push_constants), 3, bf16_spec);
++            create_mm_pipelines({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_bf16_filtered, "matmul_bf16", matmul_bf16_fp32_len, matmul_bf16_fp32_data, sizeof(vk_mat_mat_push_constants), 4, bf16_spec);  // non-coopmat mul_mm.comp: Stream-K scratch (3) + bias (4)
+         }
+         if (!tc_bf16_id_filtered.empty()) {
+             create_mm_pipelines({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_bf16_id_filtered, "matmul_id_bf16", matmul_id_bf16_fp32_len, matmul_id_bf16_fp32_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, bf16_spec);
+@@ -3455,9 +3894,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             return 0;
+         };
+     } else {
+-        device->matmul_tile_selector = [](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t /*shader_core_count*/,
++        device->matmul_tile_selector = [gcn_medium_tile](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t /*shader_core_count*/,
+                                           const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
+             if (configs.size() <= 1) return 0;
++            // GCN: the quantized lists start with the 32x16 tile (BN = 16); the float
++            // lists (tc_mm/tc_id) start with the 32x32 tile, so they keep the old path.
++            const bool quant_32x16 = configs[0].unaligned->wg_denoms[1] == 16;
++            if (gcn_medium_tile && quant_32x16) {
++                // m <= 32 rows keep the old behaviour's choice (the small tile).
++                if (m <= 32) return 0;
++                if (n <= 16) return 0;
++                if (n <= 32) return 1;
++                return (uint32_t)configs.size() - 1;
++            }
+             for (uint32_t i = 0; i < configs.size(); ++i) {
+                 if (configs[i].narrow_n_max != 0 && n <= configs[i].narrow_n_max) return i;
+             }
+@@ -3887,6 +4336,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_nc_f16_f32, "mul_mat_vec_nc_f16_f32", mul_mat_vec_nc_f16_f32_len, mul_mat_vec_nc_f16_f32_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_nc_push_constants), {1, 1, 1}, {}, 1);
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_norm_f32, "norm_f32", norm_f32_len, norm_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
++    ggml_vk_create_pipeline(device, device->pipeline_norm_mul_add_f32, "norm_mul_add_f32", norm_mul_add_f32_len, norm_mul_add_f32_data, "main", 4, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_group_norm_f32, "group_norm_f32", group_norm_f32_len, group_norm_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
+ 
+     const bool rms_subgroups = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD) && device->subgroup_arithmetic && device->subgroup_require_full_support;
+@@ -5159,6 +5609,35 @@ vk_device ggml_vk_get_device(size_t idx) {
+             device->max_nodes_per_submit = std::max(max_nodes_per_submit, 1u);
+         }
+ 
++        // Poll fences instead of sleeping in a blocking wait. Past the time cap or the
++        // streak, sleep-poll (or block, with GGML_VK_SPIN_SLEEP_US=0).
++        // Default on for AMD GCN only (measured on a GCN3 Radeon 530 under RADV: decode 2x faster;
++        // admitting up to 16 tokens raised aggregate decode at 1/2/4/8 sequences from
++        // 23.0/19.0/25.7/37.0 to 22.8/38.4/54.1/61.8 t/s on gemma-3-1b).
++        device->spin_wait       = ggml_vk_env_int("GGML_VK_SPIN_WAIT", device->architecture == AMD_GCN ? 1 : 0, 0, 1) != 0;
++        device->spin_max_us     = (uint32_t) ggml_vk_env_int("GGML_VK_SPIN_MAX_US", 2000000, 0, 60000000);
++        device->spin_streak_ms  = (uint32_t) ggml_vk_env_int("GGML_VK_SPIN_STREAK_MS", 20000, 0, 3600000);
++        device->spin_rearm_ms   = (uint32_t) ggml_vk_env_int("GGML_VK_SPIN_REARM_MS", 2000, 1, 3600000);
++        device->spin_max_tokens = (uint32_t) ggml_vk_env_int("GGML_VK_SPIN_MAX_TOKENS", 16, 1, 4096);
++        // After the streak or the per-wait cap: poll with this sleep between checks (0 = blocking wait).
++        device->spin_sleep_us   = (uint32_t) ggml_vk_env_int("GGML_VK_SPIN_SLEEP_US",
++#ifdef _WIN32
++                                                                 0,
++#else
++                                                                 50,
++#endif
++                                                                 0, 100000);
++        // Cap on total sleep-polling in one call before falling back to a blocking wait.
++        device->sleep_poll_max_ms = (uint32_t) ggml_vk_env_int("GGML_VK_SLEEP_POLL_MAX_MS", 60000, 1, 3600000);
++        // Bound the blocking fence and timeline-semaphore waits. 0 keeps the old
++        // behaviour: wait forever.
++        device->wait_timeout_ms = (uint32_t) ggml_vk_env_int("GGML_VK_WAIT_TIMEOUT_MS", 120000, 0, 2147483647);
++        GGML_LOG_INFO("ggml_vulkan: decode spin-wait %s (max %u us per wait, max %u tokens, streak %u ms, re-arm %u ms, then sleep-poll %u us)\n",
++                      device->spin_wait ? "on" : "off", device->spin_max_us, device->spin_max_tokens,
++                      device->spin_streak_ms, device->spin_rearm_ms, device->spin_sleep_us);
++        GGML_LOG_INFO("ggml_vulkan: GPU wait timeout %u ms%s\n", device->wait_timeout_ms,
++                      device->wait_timeout_ms == 0 ? " (disabled)" : "");
++
+         const bool force_disable_f16 = getenv("GGML_VK_DISABLE_F16") != nullptr;
+ 
+         device->fp16 = !force_disable_f16 && fp16_storage && fp16_compute;
+@@ -5908,6 +6387,9 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device->serialize_submissions = getenv("GGML_VK_SERIALIZE_SUBMISSIONS") != nullptr;
+ 
+         device->disable_fusion = getenv("GGML_VK_DISABLE_FUSION") != nullptr;
++
++        device->disable_encoder_fusion = getenv("GGML_VK_DISABLE_ENCODER_FUSION") != nullptr;
++        device->disable_mm_bias_fusion = getenv("GGML_VK_DISABLE_MM_BIAS_FUSION") != nullptr;
+         device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
+         device->force_stream_k = getenv("GGML_VK_FORCE_STREAM_K") != nullptr;
+ 
+@@ -7032,7 +7514,8 @@ void ggml_vk_matmul(
+         uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d,
+         uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
+         uint32_t split_k, uint32_t stream_k_groups, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3,
+-        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes) {
++        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes,
++        vk_subbuffer&& bias, bool bias_enabled) {
+         VK_LOG_DEBUG("ggml_vk_matmul(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), split_k: (" << (split_k_buffer.buffer != nullptr ? split_k_buffer.buffer->buffer : VK_NULL_HANDLE) << ", " << split_k_buffer.offset << ", " << split_k_buffer.size << "), m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", split_k: " << split_k << ", batch: " << batch << ", ne02: " << ne02 << ", ne12: " << ne12 << ", broadcast2: " << broadcast2 << ", broadcast3: " << broadcast3 << ", padded_n: " << padded_n << ")");
+     if (stream_k_groups != 0) {
+         GGML_ASSERT(batch_stride_d == m * n);
+@@ -7097,10 +7580,17 @@ void ggml_vk_matmul(
+ 
+                 vk_mat_mat_push_constants pc = {
+                     m, n_chunk, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, uint32_t(padded_n - n_base),
+-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
++                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, bias_enabled ? 1u : 0u
+                 };
+                 init_pushconst_fastdiv(pc);
+-                ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_chunk, d_chunk, d_chunk }, pc, { m, n_chunk, groups_z });
++                if (pipeline->parameter_count == 5) {
++                    // Binding 4 is only read when the flag is set; otherwise
++                    // bind an input buffer rather than one the dispatch writes.
++                    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_chunk, d_chunk, d_chunk, bias_enabled ? bias : a }, pc, { m, n_chunk, groups_z });
++                } else {
++                    GGML_ASSERT(!bias_enabled);
++                    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_chunk, d_chunk, d_chunk }, pc, { m, n_chunk, groups_z });
++                }
+                 base_work_group_z += groups_z;
+             }
+         }
+@@ -7123,13 +7613,18 @@ void ggml_vk_matmul(
+     while (base_work_group_z < batch) {
+         uint32_t groups_z = std::min(batch - base_work_group_z, ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
+ 
++        GGML_ASSERT(!bias_enabled); // each split would add the bias to its partial
+         vk_mat_mat_push_constants pc1 = {
+             m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k_split, ne02, ne12, broadcast2, broadcast3, padded_n,
+-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
++            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+         };
+         init_pushconst_fastdiv(pc1);
+         // Make sure enough workgroups get assigned for split k to work
+-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, split_k_buffer, split_k_buffer }, pc1, { (CEIL_DIV(m, pipeline->wg_denoms[0]) * pipeline->wg_denoms[0]) * split_k, n, groups_z });
++        if (pipeline->parameter_count == 5) {
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, split_k_buffer, split_k_buffer, a }, pc1, { (CEIL_DIV(m, pipeline->wg_denoms[0]) * pipeline->wg_denoms[0]) * split_k, n, groups_z });
++        } else {
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, split_k_buffer, split_k_buffer }, pc1, { (CEIL_DIV(m, pipeline->wg_denoms[0]) * pipeline->wg_denoms[0]) * split_k, n, groups_z });
++        }
+         base_work_group_z += groups_z;
+     }
+     ggml_vk_sync_buffers(ctx, subctx);
+@@ -7508,7 +8003,7 @@ static ggml_type ggml_vk_mul_mat_b_type(
+     return f16_type;
+ }
+ 
+-static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k) {
++static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k, const ggml_tensor * bias = nullptr) {
+     VK_LOG_DEBUG("ggml_vk_mul_mat_q_f16((" << src0 << ", name=" << src0->name << ", type=" << ggml_type_name(src0->type) << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
+     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << ggml_type_name(src1->type) << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
+     std::cerr << "), (" << dst << ", name=" << dst->name << ", type=" << ggml_type_name(dst->type) << ", ne0=" << dst->ne[0] << ", ne1=" << dst->ne[1] << ", ne2=" << dst->ne[2] << ", ne3=" << dst->ne[3] << ", nb0=" << dst->nb[0] << ", nb1=" << dst->nb[1] << ", nb2=" << dst->nb[2] << ", nb3=" << dst->nb[3];
+@@ -7552,6 +8047,14 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+         src1_uma = d_Qy != nullptr;
+     }
+ 
++    // When fused, dst is the ADD output and only serves as the storage target;
++    // the precision request belongs to the MUL_MAT node that feeds it.
++    const ggml_tensor * acc_src = dst;
++    if (bias != nullptr) {
++        acc_src = dst->src[0] == bias ? dst->src[1] : dst->src[0];
++        GGML_ASSERT(acc_src->op == GGML_OP_MUL_MAT);
++    }
++
+     const bool x_non_contig = (ctx->device->coopmat2 && src0->type == GGML_TYPE_F32) ||
+                               !ggml_vk_dim01_contiguous(src0);
+     // If src0 is BF16, try to use a BF16 x BF16 multiply
+@@ -7559,12 +8062,12 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+ 
+     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
+     const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
+-                                src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
++                                src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(acc_src);
+     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
+     const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
+ 
+     const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
+-                                        ggml_prec_get_acc(dst), false, can_quantize_y, prefer_f16_b);
++                                        ggml_prec_get_acc(acc_src), false, can_quantize_y, prefer_f16_b);
+ 
+     const bool quantize_y       = y_kernel_type == GGML_TYPE_Q8_1;
+     const bool y_f32_kernel     = y_kernel_type == GGML_TYPE_F32;
+@@ -7573,7 +8076,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+     ggml_type mmp_type_a = src0->type;
+     const ggml_type mmp_type_b = y_kernel_type;
+     const std::vector<vk_matmul_pipeline_pair> * mmp_map =
+-        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
++        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(acc_src));
+ 
+     const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig;
+     const bool qy_needs_dequant = y_needs_reformat;
+@@ -7581,7 +8084,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+     if (qx_needs_dequant) {
+         // dequant src0 to f16
+         mmp_type_a = f16_type;
+-        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
++        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(acc_src));
+     }
+ 
+     GGML_ASSERT(mmp_map != nullptr);
+@@ -7589,7 +8092,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+     const std::vector<vk_matmul_pipeline_pair> * regular_mmp_map = mmp_map;
+     bool use_stream_k = ctx->device->coopmat2 && !ctx->device->disable_stream_k && !disable_split_k;
+     if (use_stream_k) {
+-        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, true);
++        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(acc_src), false, true);
+         if (mmp_map == nullptr) {
+             mmp_map = regular_mmp_map;
+             use_stream_k = false;
+@@ -7607,7 +8110,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false);
+ 
+     const bool narrow_n = mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max;
+-    const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n);
++    const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k || bias != nullptr, pipeline, narrow_n);
+     const uint32_t stream_k_groups = use_stream_k ? ggml_vk_guess_stream_k_groups(ctx, pipeline, ne01, ne11, ne10, stride_d, ne12 * ne13, split_k, disable_split_k) : 0;
+     if (use_stream_k && stream_k_groups == 0) {
+         pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *regular_mmp_map, ne01, ne11, aligned, false);
+@@ -7788,6 +8291,10 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+         : (uint64_t)src1->nb[1];
+ 
+     // compute
++    vk_subbuffer d_bias {};
++    if (bias != nullptr) {
++        d_bias = ggml_vk_tensor_subbuffer(ctx, bias);
++    }
+     ggml_vk_matmul(
+         ctx, subctx, pipeline,
+         { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
+@@ -7795,7 +8302,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+         ne01, ne11, ne10,
+         ne10, ne10, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
+         split_k, stream_k_groups, ne12*ne13, ne02, ne12, r2, r3, padded_n,
+-        b_col_bytes, (uint64_t)dst->nb[1]
++        b_col_bytes, (uint64_t)dst->nb[1], std::move(d_bias), bias != nullptr
+     );  // NOLINT
+ 
+     if (x_non_contig || qx_needs_dequant) {
+@@ -8665,7 +9172,16 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
+         folded = ggml_vk_mat_vec_folds_weight_scale(dst->src[2]);
+     } else {
+-        ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false);
++        // A fused MUL_MAT + ADD writes the ADD output and adds the bias in the
++        // mul_mm store loop (see mm_bias_ok).
++        const ggml_tensor * bias = nullptr;
++        ggml_tensor * out = dst;
++        if (ctx->num_additional_fused_ops > 0 && dst->op == GGML_OP_MUL_MAT) {
++            const ggml_tensor * add = cgraph->nodes[node_idx + 1];
++            bias = add->src[0] == dst ? add->src[1] : add->src[0];
++            out = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
++        }
++        ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, out, false, bias);
+     }
+ 
+     if (dst->src[2] != nullptr && !folded) {
+@@ -12776,12 +13292,51 @@ void ggml_vk_silu_back(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_SILU_BACK, { (uint32_t)ggml_nelements(src0), 0, 0.0f, 0.0f, 0.0f, 0.0f });
+ }
+ 
+-void ggml_vk_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+-    float * op_params = (float *)dst->op_params;
+-    vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, dst);
++void ggml_vk_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
++    ggml_tensor * norm = cgraph->nodes[node_idx];
++    const ggml_tensor * src0 = norm->src[0];
++    float * op_params = (float *)norm->op_params;
++
++    if (ctx->fused_norm_mul_add) {
++        ggml_tensor * mul = cgraph->nodes[node_idx + 1];
++        ggml_tensor * add = cgraph->nodes[node_idx + 2];
++        const ggml_tensor * weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
++        const ggml_tensor * bias   = add->src[0] == mul  ? add->src[1] : add->src[0];
++
++        vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, add);
++        p.param1 = op_params[0];
++        // 0: 1-D scale/bias broadcast over every row; 1: row-major with the input's shape
++        p.param2 = (weight->ne[1] == 1 && weight->ne[2] == 1 && weight->ne[3] == 1) ? 0.0f : 1.0f;
++        init_pushconst_tensor_offsets(ctx, p, src0, nullptr, nullptr, nullptr, add);
++        // The shader derives input and output row addresses from these divisors (strided or permuted inputs).
++        init_pushconst_fastdiv(p);
++
++        std::array<uint32_t, 3> elements;
++        const uint32_t nr = ggml_nrows(src0);
++        if (nr > 262144) {
++            elements = { 512, 512, CEIL_DIV(nr, 262144) };
++        } else if (nr > 512) {
++            elements = { 512, CEIL_DIV(nr, 512), 1 };
++        } else {
++            elements = { nr, 1, 1 };
++        }
++
++        vk_pipeline pipeline = ctx->device->pipeline_norm_mul_add_f32;
++        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++            {
++                ggml_vk_tensor_subbuffer(ctx, src0, true),
++                ggml_vk_tensor_subbuffer(ctx, add, true),
++                ggml_vk_tensor_subbuffer(ctx, weight, true),
++                ggml_vk_tensor_subbuffer(ctx, bias, true),
++            }, p, elements);
++        return;
++    }
++
++    vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, norm);
+     p.param1 = op_params[0];
+ 
+-    ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_NORM, std::move(p));
++    ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, norm, GGML_OP_NORM, std::move(p));
+ }
+ 
+ void ggml_vk_group_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+@@ -14251,6 +14806,7 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
+         // Submit and wait for any pending work before reallocating the buffers
+         ggml_vk_ctx_end(subctx);
+         ggml_vk_submit(subctx, {});
++        ggml_vk_spin_note_submit(ctx);  // this mid-graph submit is graph work too
+         ctx->submit_pending = true;
+         ggml_vk_synchronize(ctx);
+         GGML_ASSERT(ctx->compute_ctx.expired());
+@@ -14582,7 +15138,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+     case GGML_OP_NORM:
+-        ggml_vk_norm(ctx, compute_ctx, src0, node);
++        ggml_vk_norm(ctx, compute_ctx, cgraph, node_idx);
+ 
+         break;
+     case GGML_OP_GROUP_NORM:
+@@ -14909,6 +15465,9 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+             ggml_vk_submit(subctx, {});
+         }
+         ctx->submit_pending = true;
++        // Capture the wait policy with this graph's submission, not at wait time:
++        // a later graph_compute on this context must not change how these fences wait.
++        ggml_vk_spin_note_submit(ctx);
+ 
+ #ifdef GGML_VULKAN_CHECK_RESULTS
+         ggml_vk_synchronize(ctx);
+@@ -15219,6 +15778,9 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
+     vk_buffer dev_buffer = nullptr;
+     try {
+         dev_buffer = ggml_vk_create_buffer_device(ctx->device, size);
++    } catch (vk::DeviceLostError &) {
++        ggml_vk_abort_device_lost(ctx->device, "buffer_type_alloc_buffer");
++        throw;
+     } catch (const vk::SystemError& e) {
+         return nullptr;
+     }
+@@ -15557,7 +16119,9 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+ 
+         if (ctx->device->serialize_submissions) {
+             ggml_vk_submit(compute_ctx, ctx->fence);
+-            VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "synchronize waitForFences", ctx->device);
++            // Keep upstream's blocking wait here, matching submit_after()'s serialized
++            // path; the spin-wait applies to the normal wait_for_fence path below.
++            ggml_vk_wait_fence(ctx->device, ctx->fence, "synchronize waitForFences");
+             ctx->device->device.resetFences({ ctx->fence });
+         } else {
+             ggml_vk_submit(compute_ctx, {});
+@@ -15755,9 +16319,157 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+         }
+     }
+ 
++    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_NORM &&
++        ops.begin()[1] == GGML_OP_MUL && ops.begin()[2] == GGML_OP_ADD) {
++        // Additional constraints specific to the LayerNorm (norm * weight + bias) fusion.
++        const ggml_tensor * norm = cgraph->nodes[node_idx];
++        const ggml_tensor * mul  = cgraph->nodes[node_idx + 1];
++        const ggml_tensor * add  = cgraph->nodes[node_idx + 2];
++
++        // The shader only handles f32.
++        if (norm->src[0]->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32 ||
++            mul->src[0]->type != GGML_TYPE_F32 || mul->src[1]->type != GGML_TYPE_F32 ||
++            mul->type != GGML_TYPE_F32 ||
++            add->src[0]->type != GGML_TYPE_F32 || add->src[1]->type != GGML_TYPE_F32 ||
++            add->type != GGML_TYPE_F32) {
++            return false;
++        }
++
++        const ggml_tensor * weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
++        const ggml_tensor * bias   = add->src[0] == mul  ? add->src[1] : add->src[0];
++
++        // The shader reads the scale and bias linearly. It supports either a 1-D vector
++        // broadcast over every row, or a full row-major tensor matching the input shape.
++        // Weight and bias share the param2 selector, so they must use the same case.
++        auto const &scale_shape_ok = [&](const ggml_tensor * t) {
++            if (t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1) {
++                return t->ne[0] == norm->src[0]->ne[0];
++            }
++            return ggml_are_same_shape(t, norm->src[0]);
++        };
++        if (!scale_shape_ok(weight) || !scale_shape_ok(bias)) {
++            return false;
++        }
++        const bool weight_broadcast = weight->ne[1] == 1 && weight->ne[2] == 1 && weight->ne[3] == 1;
++        const bool bias_broadcast   = bias->ne[1] == 1 && bias->ne[2] == 1 && bias->ne[3] == 1;
++        if (weight_broadcast != bias_broadcast) {
++            return false;
++        }
++        // The shader indexes the scale and bias flat, so they must be contiguous.
++        if (!ggml_is_contiguous(weight) || !ggml_is_contiguous(bias)) {
++            return false;
++        }
++        if (get_misalign_bytes(ctx, weight) != 0 || get_misalign_bytes(ctx, bias) != 0 ||
++            get_misalign_bytes(ctx, add) != 0) {
++            return false;
++        }
++        // One dispatch reads the norm input, weight and bias while writing the final output: any memory shared
++        // between the output and those inputs (an in-place ADD into the bias, a transposed view of the output
++        // as the input, ...) could be overwritten by one work-group before another reads it. Writing in place
++        // over the elided MUL result is fine; everything else that overlaps is not fused.
++        auto const &overlaps_output = [&](const ggml_tensor * t) {
++            if (t->buffer != add->buffer) {
++                return false;
++            }
++            if (t->data == nullptr || add->data == nullptr) {
++                return true; // cannot tell: do not fuse
++            }
++            const char * a0 = (const char *) add->data;
++            const char * t0 = (const char *) t->data;
++            return t0 < a0 + ggml_nbytes(add) && a0 < t0 + ggml_nbytes(t);
++        };
++        // The input may be the output's own memory with the identical layout (the graph allocator reuses it in
++        // place): each work-group reads its whole row before writing that same row.
++        const ggml_tensor * x = norm->src[0];
++        const bool x_same_mapping = x->buffer == add->buffer && x->data == add->data &&
++                                    ggml_are_same_shape(x, add) && ggml_are_same_stride(x, add);
++        if ((!x_same_mapping && overlaps_output(x)) || overlaps_output(weight) || overlaps_output(bias)) {
++            return false;
++        }
++    }
++
++    // mul_mm bias epilogue: a 1-D f32 bias over the output rows, broadcast over
++    // the columns and batches. The shader only reads it in the subgroup
++    // mul_mm variants, and split-k is disabled for a fused dispatch.
++    auto const &mm_bias_ok = [&](const ggml_tensor *mul, const ggml_tensor *add, const ggml_tensor *bias) {
++        if (ctx->device->disable_mm_bias_fusion) {
++            return false;
++        }
++        if (ctx->device->coopmat_support || ctx->device->coopmat2 || ctx->device->integer_dot_product) {
++            return false;
++        }
++        if (add->src[0] != mul && add->src[1] != mul) {
++            return false;
++        }
++        if (!ggml_are_same_shape(mul, add)) {
++            return false;
++        }
++        if (mul->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
++            return false;
++        }
++        // The fused dispatch goes straight to mul_mm, so refuse anything the
++        // unfused chain would have sent to a mat-vec kernel instead. Requiring
++        // an F32 RHS keeps the dispatch on the plain mul_mm path, and the
++        // swapped-input path (M == 1, N > mul_mat_vec_max_cols) has no bias
++        // epilogue: its fallback can request a copy pipeline that does not
++        // exist for the RHS type.
++        const ggml_tensor * mm_src0 = mul->src[0];
++        const ggml_tensor * mm_src1 = mul->src[1];
++        if (mm_src1->type != GGML_TYPE_F32) {
++            return false;
++        }
++        if ((mm_src0->type == GGML_TYPE_F32 || mm_src0->type == GGML_TYPE_F16) &&
++            mul->ne[0] == 1 && mul->ne[1] > mul_mat_vec_max_cols &&
++            mm_src0->ne[2] == 1 && mm_src0->ne[3] == 1 &&
++            mm_src1->ne[2] == 1 && mm_src1->ne[3] == 1 &&
++            ggml_is_contiguous(mm_src0) && ggml_is_contiguous(mm_src1) && ggml_is_contiguous(mul) &&
++            get_misalign_bytes(ctx, mm_src0) == 0 && get_misalign_bytes(ctx, mm_src1) == 0 && get_misalign_bytes(ctx, mul) == 0) {
++            return false;
++        }
++        if (bias->ne[0] != mul->ne[0] || bias->ne[1] != 1 || bias->ne[2] != 1 || bias->ne[3] != 1) {
++            return false;
++        }
++        if (!ggml_is_contiguous(bias) || !ggml_is_contiguous(mul) || !ggml_is_contiguous(add)) {
++            return false;
++        }
++        if (get_misalign_bytes(ctx, bias) != 0 || get_misalign_bytes(ctx, add) != 0) {
++            return false;
++        }
++        // One dispatch reads the mat-mul inputs and the bias while writing the
++        // ADD output, so none of them may share memory with it.
++        auto const &overlaps = [&](const ggml_tensor * t) {
++            if (t->buffer != add->buffer) {
++                return false;
++            }
++            if (t->data == nullptr || add->data == nullptr) {
++                return true;
++            }
++            const char * a0 = (const char *) add->data;
++            const char * t0 = (const char *) t->data;
++            return t0 < a0 + ggml_nbytes(add) && a0 < t0 + ggml_nbytes(t);
++        };
++        if (overlaps(bias) || overlaps(mul->src[0]) || overlaps(mul->src[1])) {
++            return false;
++        }
++        if (ggml_vk_can_use_fwht(ctx, mul->src[1], mul)) {
++            return false;
++        }
++        // The M-splitting path views the output in slices; the bias would have
++        // to be sliced with it. Leave that case to the separate ADD for now.
++        if (ggml_nbytes(mul->src[0]) > ctx->device->properties.limits.maxStorageBufferRange) {
++            return false;
++        }
++        return true;
++    };
++
+     auto const &mm_add_ok = [&](const ggml_tensor *mul, const ggml_tensor *add) {
+         const ggml_tensor *bias = add->src[0] == mul ? add->src[1] : add->src[0];
+ 
++        // n above the mat-vec kernel's column limit takes the mul_mm path
++        if (mul->op == GGML_OP_MUL_MAT && mul->ne[1] > mul_mat_vec_max_cols) {
++            return mm_bias_ok(mul, add, bias);
++        }
++
+         // mat-vec only
+         if (ggml_nrows(mul) != 1) {
+             return false;
+@@ -16401,10 +17113,36 @@ static int32_t find_first_set(uint32_t x) {
+     return ret;
+ }
+ 
++// Token count of a graph for the spin-wait gate: the widest activation operand of any
++// matrix multiply (src1->ne[1], src1->ne[2] for MUL_MAT_ID). 0 means no matrix multiply.
++// This width is a heuristic, not the microbatch token count: a graph slice may hold one
++// token per stream, and a standalone batched matmul with ne[1] == 1 can still be wide.
++static int64_t ggml_vk_graph_tokens(const ggml_cgraph * cgraph) {
++    int64_t tokens = 0;
++    for (int i = 0; i < cgraph->n_nodes; i++) {
++        const ggml_tensor * node = cgraph->nodes[i];
++        // Skip nodes this backend does not compute; their operands say nothing about
++        // the work Vulkan will actually submit.
++        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++            continue;
++        }
++        if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[1]) {
++            const int64_t n = node->op == GGML_OP_MUL_MAT_ID ? node->src[1]->ne[2] : node->src[1]->ne[1];
++            tokens = std::max(tokens, n);
++        }
++    }
++    return tokens;
++}
++
+ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+ 
++    // Avoid scanning the graph when spinning is disabled.
++    if (ctx->device->spin_wait) {
++        ggml_vk_spin_note_graph(ctx, ggml_vk_graph_tokens(cgraph));
++    }
++
+     ctx->device->diag_cgraph = nullptr;
+     ctx->device->diag_prev_start = -1;
+     ctx->device->diag_prev_end = -1;
+@@ -16503,18 +17241,29 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+ 
+     auto const submit_after = [&](int start, int end) {
+         if (ctx->device->serialize_submissions) {
++            vk::Result res = vk::Result::eSuccess;
+             try {
+-                auto res = ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX);
+-                if (res != vk::Result::eSuccess) {
+-                    GGML_LOG_ERROR("ggml_vulkan: waitForFences error during serialized submission\n");
+-                    throw vk::SystemError(vk::make_error_code(res), "ggml_vulkan: waitForFences during serialized submission");
+-                }
++                res = ctx->device->device.waitForFences({ ctx->fence }, true, ggml_vk_wait_timeout_ns(ctx->device));
+             } catch (vk::DeviceLostError &) {
+                 ggml_vk_print_device_fault_info(ctx->device);
+                 GGML_LOG_ERROR("ggml_vulkan: device lost on %s waiting for submission (nodes %d to %d):\n",
+                         ctx->device->name.c_str(), start, end);
+                 ggml_vk_print_node_list(cgraph, start, end);
+-                throw;
++                GGML_ABORT("Vulkan device lost during serialized submission");
++            }
++            if (res == vk::Result::eTimeout) {
++                ggml_vk_abort_wait_timeout(ctx->device, "serialized submission waitForFences");
++            }
++            if (res == vk::Result::eErrorDeviceLost) {
++                ggml_vk_print_device_fault_info(ctx->device);
++                GGML_LOG_ERROR("ggml_vulkan: device lost on %s waiting for submission (nodes %d to %d):\n",
++                        ctx->device->name.c_str(), start, end);
++                ggml_vk_print_node_list(cgraph, start, end);
++                GGML_ABORT("Vulkan device lost during serialized submission");
++            }
++            if (res != vk::Result::eSuccess) {
++                GGML_LOG_ERROR("ggml_vulkan: waitForFences error during serialized submission\n");
++                throw vk::SystemError(vk::make_error_code(res), "ggml_vulkan: waitForFences during serialized submission");
+             }
+             ctx->device->device.resetFences({ ctx->fence });
+             ctx->submit_pending = false;
+@@ -16565,6 +17314,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_topk_qsa = false;
+         ctx->fused_hc_post_gate = false;
+         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
++        ctx->fused_norm_mul_add = false;
+         const char *fusion_string {};
+         if (!ctx->device->disable_fusion) {
+             uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
+@@ -16637,6 +17387,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD;
+                 fusion_string = "RMS_NORM_MUL_ADD";
+                 std::fill_n(op_srcs_fused_elementwise, 3, true);
++            } else if (!ctx->device->disable_encoder_fusion && ggml_vk_can_fuse(ctx, cgraph, i, norm_mul_add_pattern)) {
++                ctx->num_additional_fused_ops = 2;
++                ctx->fused_norm_mul_add = true;
++                fusion_string = "NORM_MUL_ADD";
++                std::fill_n(op_srcs_fused_elementwise, 3, true);
+             } else if (ggml_can_fuse_subgraph(cgraph, i, rms_norm_view_set_rows_pattern, { i + 2 }) &&
+                        ggml_check_edges(cgraph, i, rms_norm_view_set_rows_edges) &&
+                        ggml_vk_can_fuse_rms_norm_set_rows(ctx, cgraph, i)) {
+@@ -16807,6 +17562,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_topk_qsa = false;
+                 ctx->fused_hc_post_gate = false;
+                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
++                ctx->fused_norm_mul_add = false;
+                 fusion_string = nullptr;
+             }
+         }
+@@ -16872,37 +17628,50 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ggml_vk_ctx_end(compute_ctx);
+ 
+         ggml_vk_submit(compute_ctx, ctx->device->fence);
+-        VK_CHECK(ctx->device->device.waitForFences({ ctx->device->fence }, true, UINT64_MAX), "GGML_VULKAN_PERF waitForFences", ctx->device);
++        ggml_vk_wait_fence(ctx->device, ctx->device->fence, "GGML_VULKAN_PERF waitForFences");
+         ctx->device->device.resetFences({ ctx->device->fence });
+         ctx->compute_ctx.reset();
+ 
+         // Get the results and pass them to the logger
+         std::vector<uint64_t> timestamps(cgraph->n_nodes + 1);
+-        VK_CHECK(ctx->device->device.getQueryPoolResults(ctx->query_pool, 0, ctx->query_idx, (cgraph->n_nodes + 1)*sizeof(uint64_t), timestamps.data(), sizeof(uint64_t), vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait), "get timestamp results", ctx->device);
+-        if (!vk_perf_logger_concurrent) {
+-            // Log each op separately
+-            for (int i = 1; i < ctx->query_idx; i++) {
+-                auto node = ctx->query_nodes[i];
+-                auto name = ctx->query_fusion_names[i];
+-                ctx->perf_logger->log_timing(node, name, uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod));
+-            }
++        // The bounded fence wait just above covers these timestamps, so do not add eWait
++        // here; if the results are not ready yet, skip this sample instead of blocking.
++        vk::Result query_result = vk::Result::eSuccess;
++        try {
++            query_result = ctx->device->device.getQueryPoolResults(ctx->query_pool, 0, ctx->query_idx, (cgraph->n_nodes + 1)*sizeof(uint64_t), timestamps.data(), sizeof(uint64_t), vk::QueryResultFlagBits::e64);
++        } catch (vk::DeviceLostError &) {
++            ggml_vk_print_device_lost_info(ctx->device);
++            GGML_ABORT("Vulkan device lost");
++        }
++        if (query_result == vk::Result::eNotReady) {
++            // Results not ready: skip this sample.
+         } else {
+-            // Log each group of nodes
+-            int prev_node_idx = 0;
+-            for (int i = 1; i < ctx->query_idx; i++) {
+-                auto cur_node_idx = ctx->query_node_idx[i];
+-                std::vector<ggml_tensor *> nodes;
+-                std::vector<const char *> names;
+-                for (int node_idx = prev_node_idx; node_idx < cur_node_idx; ++node_idx) {
+-                    if (ggml_op_is_empty(cgraph->nodes[node_idx]->op)) {
+-                        continue;
++            VK_CHECK(query_result, "get timestamp results", ctx->device);
++            if (!vk_perf_logger_concurrent) {
++                // Log each op separately
++                for (int i = 1; i < ctx->query_idx; i++) {
++                    auto node = ctx->query_nodes[i];
++                    auto name = ctx->query_fusion_names[i];
++                    ctx->perf_logger->log_timing(node, name, uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod));
++                }
++            } else {
++                // Log each group of nodes
++                int prev_node_idx = 0;
++                for (int i = 1; i < ctx->query_idx; i++) {
++                    auto cur_node_idx = ctx->query_node_idx[i];
++                    std::vector<ggml_tensor *> nodes;
++                    std::vector<const char *> names;
++                    for (int node_idx = prev_node_idx; node_idx < cur_node_idx; ++node_idx) {
++                        if (ggml_op_is_empty(cgraph->nodes[node_idx]->op)) {
++                            continue;
++                        }
++                        nodes.push_back(cgraph->nodes[node_idx]);
++                        names.push_back(ctx->query_fusion_names[node_idx]);
++                        node_idx += ctx->query_fusion_node_count[node_idx];
+                     }
+-                    nodes.push_back(cgraph->nodes[node_idx]);
+-                    names.push_back(ctx->query_fusion_names[node_idx]);
+-                    node_idx += ctx->query_fusion_node_count[node_idx];
++                    prev_node_idx = cur_node_idx;
++                    ctx->perf_logger->log_timing(nodes, names, uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod));
+                 }
+-                prev_node_idx = cur_node_idx;
+-                ctx->perf_logger->log_timing(nodes, names, uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod));
+             }
+         }
+         ctx->perf_logger->print_timings();
+@@ -17063,6 +17832,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         if (keep_pattern(rms_norm_mul_add_pattern)) {
+             continue;
+         }
++        if (keep_pattern(norm_mul_add_pattern)) {
++            continue;
++        }
+         if (keep_pattern(rms_norm_mul_rope_view_set_rows_pattern)) {
+             continue;
+         }
+@@ -17114,6 +17886,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 in_qsa_pattern(j) ||
+                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
+                 match_pattern(rms_norm_mul_add_pattern, j) ||
++                match_pattern(norm_mul_add_pattern, j) ||
+                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
+                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
+                 match_pattern(rope_view_set_rows_pattern, j) ||
+@@ -17124,7 +17897,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             for (int c = first_unused; c < j; ++c) {
+                 if (!used[c] &&
+                     is_src_of(graph->nodes[j], graph->nodes[c]) &&
+-                    !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_RMS_NORM && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
++                    !(c == current_set.back() && (graph->nodes[c]->op == GGML_OP_RMS_NORM || graph->nodes[c]->op == GGML_OP_NORM) && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
+                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_UNARY && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
+                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT && graph->nodes[j]->op == GGML_OP_ADD) &&
+                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_ADD_ID) &&
+@@ -18369,8 +19142,9 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
+     if (vkev->has_event) {
+         vk::Semaphore sem = vkev->tl_semaphore.s;
+         uint64_t val = vkev->tl_semaphore.value;
+-        vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, sem, val};
+-        VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
++        // With no sleep-poll phase there is no deadline to share yet: a single wait takes
++        // the full timeout without an extra clock read.
++        ggml_vk_wait_semaphore_ns(device, sem, val, ggml_vk_wait_timeout_ns(device), "event_synchronize");
+ 
+         // Reset and move submitted events
+         for (auto& event : vkev->events_submitted) {
+@@ -18699,7 +19473,7 @@ void vk_queue_handle_synchronized::submit(vk::ArrayProxy<const vk::SubmitInfo> s
+         if (auto dev = device.lock()) {
+             ggml_vk_print_device_lost_info(dev);
+         }
+-        throw;
++        GGML_ABORT("Vulkan device lost during queue submit");
+     }
+ }
+ 
+@@ -18715,7 +19489,7 @@ void vk_queue_handle_unsynchronized::submit(vk::ArrayProxy<const vk::SubmitInfo>
+         if (auto dev = device.lock()) {
+             ggml_vk_print_device_lost_info(dev);
+         }
+-        throw;
++        GGML_ABORT("Vulkan device lost during queue submit");
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+index c9a28199..7a4bf7ab 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+@@ -126,6 +126,13 @@ layout (binding = 1) readonly buffer B_SCALAR {B_TYPE_SCALAR data_b_scalar[];};
+ layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
+ #ifndef MUL_MAT_ID
+ layout (binding = 3) writeonly buffer S {D_TYPE data_s[];};
++// Optional bias epilogue (MUL_MAT + ADD), in the slot after the Stream-K
++// scratch buffer. MUL_MAT_ID already uses binding 3 for the ids and 4 for the
++// row map, and the coopmat store paths have their own layout, so both are
++// excluded. The store loop reads it only when p.bias_enabled is set.
++#if !defined(COOPMAT)
++layout (binding = 4) readonly buffer BIAS {float data_bias[];};
++#endif
+ #endif
+ 
+ #ifdef MUL_MAT_ID
+@@ -173,6 +180,11 @@ layout (push_constant) uniform parameter
+     uint broadcast3_mp;
+     uint div_Ls0;
+     uint div_Ls1;
++#if !defined(COOPMAT)
++    // Kept at the end, field-for-field with vk_mat_mat_push_constants, so the
++    // Stream-K fields above keep their offsets.
++    uint bias_enabled;
++#endif
+ #endif
+ } p;
+ 
+@@ -607,11 +619,25 @@ void main() {
+                             data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
+                         }
+                     } else {
++                        float v0 = float(sums[sums_idx].x);
++                        float v1 = float(sums[sums_idx].y);
++                        // The bias is ne0 (== p.M) long and is broadcast over
++                        // the columns (tokens) and the batches, so it is
++                        // indexed by the output row only. Split-k and Stream-K
++                        // never enable this: each partial would add the bias.
++                        if (p.bias_enabled != 0) {
++                            if (dr_warp + 2 * cr < p.M) {
++                                v0 += data_bias[dr_warp + 2 * cr];
++                            }
++                            if (dr_warp + 2 * cr + 1 < p.M) {
++                                v1 += data_bias[dr_warp + 2 * cr + 1];
++                            }
++                        }
+                         if (dr_warp + 2 * cr < p.M && dc_warp + cc < p.N) {
+-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
++                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(v0);
+                         }
+                         if (dr_warp + 2 * cr + 1 < p.M && dc_warp + cc < p.N) {
+-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
++                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(v1);
+                         }
+                     }
+ #endif // MUL_MAT_ID
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/norm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/norm.comp
+index ebf9c449..7b203a61 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/norm.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/norm.comp
+@@ -8,6 +8,12 @@
+ 
+ layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+ 
++#if defined(NORM_MUL_ADD_FUSION)
++// affine (scale, bias) folded into the norm: out = norm(x) * scale + bias
++layout (binding = 2) readonly buffer B {float data_b[];};
++layout (binding = 3) readonly buffer C {float data_c[];};
++#endif
++
+ shared vec2 sum[BLOCK_SIZE];
+ 
+ void main() {
+@@ -41,6 +47,13 @@ void main() {
+     const float inv_std = inversesqrt(var + p.param1);
+ 
+     [[unroll]] for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
+-        data_d[d_base + i0*p.nb10] = D_TYPE((float(data_a[a_base + i0*p.nb00]) - mean) * inv_std);
++        float res = (float(data_a[a_base + i0*p.nb00]) - mean) * inv_std;
++#if defined(NORM_MUL_ADD_FUSION)
++        // param2 != 0 selects scale/bias with the same (row-major) shape as the input;
++        // otherwise they are a 1-D vector broadcast over every row.
++        const uint widx = p.param2 != 0.0f ? row * p.ne00 + i0 : i0;
++        res = res * data_b[widx] + data_c[widx];
++#endif
++        data_d[d_base + i0*p.nb10] = D_TYPE(res);
+     }
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index a905b7c8..ed9d06c1 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -883,6 +883,7 @@ void process_shaders() {
+ 
+     // Norms
+     string_to_spv("norm_f32", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
++    string_to_spv("norm_mul_add_f32", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"NORM_MUL_ADD_FUSION", "1"}}));
+     string_to_spv("group_norm_f32", "group_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     for (bool use_subgroups : {false, true}) {
+         const std::string suffix = use_subgroups ? "_subgroup" : "";
+-- 
+2.56.1.windows.1
+

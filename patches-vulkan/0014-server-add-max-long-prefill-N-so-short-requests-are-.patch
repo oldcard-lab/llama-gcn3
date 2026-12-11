@@ -1,0 +1,693 @@
+From ac5008051ba72c4c170be5895f285d584d5f2eb0 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 13:16:33 -0600
+Subject: [PATCH 14/17] server: add --max-long-prefill N so short requests are
+ not starved by concurrent long prefills
+
+With several slots prefilling long prompts at once, the scheduler gives most of every batch to those prefills and a
+short request that got a free slot can still miss its deadline. --max-long-prefill N (default 0 = unchanged) allows
+at most N slots to prefill a prompt of at least --long-prefill-tokens T (default 512) at the same time. A long task
+over the cap waits in the deferred queue; short tasks are never held. Deferred tasks are retried when a long prefill
+ends, when a slot is released, and on every loop pass while a slot is idle, so a promoted task that fails before
+taking a slot cannot strand the rest. Shared-prefix decision children obey the cap; TTS tasks are classified by the
+token count of their input text (approximate).
+
+For --max-queued, a request whose tasks the cap would hold counts as waiting even when a slot is free; a parent and
+its n_cmpl children count as one group. With the cap off the --max-queued rule is unchanged. /metrics gains
+llamacpp:long_prefill_slots; a unit test checks the cap and that a short request completes during a long prefill.
+
+Assisted-by: SubQ Savant 1.4 (code)
+Assisted-by: Codex gpt-6.2-astra (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ common/arg.cpp                                |  20 ++
+ common/common.h                               |   2 +
+ tools/server/README.md                        |   3 +
+ tools/server/server-context.cpp               | 198 ++++++++++++++++--
+ tools/server/server-queue.cpp                 |  37 ++--
+ tools/server/server-queue.h                   |   3 +-
+ tools/server/server-task.cpp                  |   4 +
+ tools/server/server-task.h                    |   1 +
+ .../tests/unit/test_max_long_prefill.py       | 149 +++++++++++++
+ tools/server/tests/utils.py                   |   6 +
+ 10 files changed, 395 insertions(+), 28 deletions(-)
+ create mode 100644 tools/server/tests/unit/test_max_long_prefill.py
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index f176520f..bee275bb 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2523,6 +2523,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+                 params.n_max_queued = value;
+             }
+         ).set_env("LLAMA_ARG_MAX_QUEUED").set_examples({LLAMA_EXAMPLE_SERVER}));
++        add_opt(common_arg(
++            {"--max-long-prefill"}, "N",
++            string_format("max slots prefilling a long prompt at the same time, extra long tasks wait in the deferred queue, 0 = unlimited (default: %d)", params.n_max_long_prefill),
++            [](common_params & params, int value) {
++                if (value < 0) {
++                    throw std::invalid_argument("error: invalid value for max_long_prefill\n");
++                }
++                params.n_max_long_prefill = value;
++            }
++        ).set_env("LLAMA_ARG_MAX_LONG_PREFILL").set_examples({LLAMA_EXAMPLE_SERVER}));
++        add_opt(common_arg(
++            {"--long-prefill-tokens"}, "T",
++            string_format("prompt length in tokens from which a task counts as long prefill (default: %d)", params.n_long_prefill_tokens),
++            [](common_params & params, int value) {
++                if (value <= 0) {
++                    throw std::invalid_argument("error: invalid value for long_prefill_tokens\n");
++                }
++                params.n_long_prefill_tokens = value;
++            }
++        ).set_env("LLAMA_ARG_LONG_PREFILL_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+     } else {
+         add_opt(common_arg(
+             {"-np", "--parallel"}, "N",
+diff --git a/common/common.h b/common/common.h
+index 6cd753bb..3b294239 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -475,6 +475,8 @@ struct common_params {
+     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
+     int32_t n_parallel            =     1; // number of parallel sequences to decode
+     int32_t n_max_queued          =     0; // max completion requests waiting in the server queue (0 = unlimited)
++    int32_t n_max_long_prefill    =     0; // max slots prefilling a long prompt at the same time (0 = unlimited)
++    int32_t n_long_prefill_tokens =   512; // prompt length from which a task counts as long
+     int32_t n_sequences           =     1; // number of sequences to decode
+     int32_t n_outputs_max         =     0; // max outputs in a batch (0 = n_batch)
+     int32_t n_outputs_max_per_seq =     1; // max outputs per sequence
+diff --git a/tools/server/README.md b/tools/server/README.md
+index ae29a6f3..1d3622da 100644
+--- a/tools/server/README.md
++++ b/tools/server/README.md
+@@ -177,6 +177,8 @@ For the full list of features, please refer to [server's changelog](https://gith
+ | `--pooling {none,mean,cls,last,rank}` | pooling type for embeddings, use model default if unspecified<br/>(env: LLAMA_ARG_POOLING) |
+ | `-np, --parallel N` | number of server slots (default: -1, -1 = auto)<br/>(env: LLAMA_ARG_N_PARALLEL) |
+ | `--max-queued N` | soft limit on completion tasks waiting for a slot, 0 = unlimited (default: 0). A request that fits in the free slots is always admitted; otherwise, if its waiting tasks would bring the queue above N, it is answered with HTTP 503 `server is busy, retry later` and `Retry-After: 1` instead of waiting. Concurrent requests can exceed N briefly.<br/>(env: LLAMA_ARG_MAX_QUEUED) |
++| `--max-long-prefill N` | max slots prefilling a long prompt at the same time, 0 = unlimited (default: 0). A long task that would exceed N waits in the deferred queue. For `--max-queued`, a long request that cannot start because the cap is full counts as waiting even when a slot is physically free (short tasks can still use free slots). Short tasks are never held by this rule. A TTS request is classified by the token count of its input text (approximate: a speaker prefix or system prompt added by the model is not counted). This keeps short requests from timing out behind several long prefills.<br/>(env: LLAMA_ARG_MAX_LONG_PREFILL) |
++| `--long-prefill-tokens T` | prompt length in tokens from which a task counts as long prefill (default: 512). Uses the tokenized prompt, including any prefix that may later be reused from cache.<br/>(env: LLAMA_ARG_LONG_PREFILL_TOKENS) |
+ | `-cb, --cont-batching, -nocb, --no-cont-batching` | whether to enable continuous batching (a.k.a dynamic batching) (default: enabled)<br/>(env: LLAMA_ARG_CONT_BATCHING) |
+ | `-mm, --mmproj FILE` | path to a multimodal projector file. see tools/mtmd/README.md<br/>note: if -hf is used, this argument can be omitted<br/>(env: LLAMA_ARG_MMPROJ) |
+ | `-mmu, --mmproj-url URL` | URL to a multimodal projector file. see tools/mtmd/README.md<br/>(env: LLAMA_ARG_MMPROJ_URL) |
+@@ -1246,6 +1248,7 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
+ | `llamacpp:predicted_tokens_seconds` | Gauge | Average generation throughput in tokens/s. |
+ | `llamacpp:requests_processing` | Gauge | Number of requests processing. |
+ | `llamacpp:requests_deferred` | Gauge | Number of requests deferred. |
++| `llamacpp:long_prefill_slots` | Gauge | Number of slots prefilling a long prompt (see `--max-long-prefill`). |
+ | `llamacpp:n_tokens_max` | Counter | High watermark of the context size observed. |
+ | `llamacpp:n_decode_total` | Counter | Total Number of llama_decode() calls. |
+ | `llamacpp:n_busy_slots_per_decode` | Gauge | Average number of busy slots per llama_decode() call. |
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 62d9feb5..e7ab1485 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -338,6 +338,9 @@ struct server_slot {
+     // state
+     slot_state state = SLOT_STATE_IDLE;
+ 
++    // a shared-prefix child already got the parent prefix and may wait for the long cap
++    bool shared_copied = false;
++
+     server_prompt prompt;
+ 
+     bool prompt_save(server_prompt_cache & prompt_cache) const {
+@@ -434,6 +437,7 @@ struct server_slot {
+         stop           = STOP_TYPE_NONE;
+         stopping_word  = "";
+         n_sent_text    = 0;
++        shared_copied  = false;
+ 
+         if (can_speculate()) {
+             spec_draft.clear();
+@@ -1078,6 +1082,20 @@ public:
+         return std::max<int32_t>(0, (int32_t) slots.size() - n_processing_slots.load(std::memory_order_relaxed));
+     }
+ 
++    // room left under the long prefill cap as last published by update_slots()
++    // (same relaxed atomic and staleness as get_n_free_slots); INT32_MAX when unlimited
++    int32_t get_n_long_prefill_left() const {
++        if (params_base.n_max_long_prefill <= 0) {
++            return INT32_MAX;
++        }
++        return std::max(0, params_base.n_max_long_prefill - n_long_prefill_slots_pub.load(std::memory_order_relaxed));
++    }
++
++    // for admission control, which must classify a posted task like the scheduler does
++    bool task_is_long(const server_task & task) const {
++        return is_long_prefill(task);
++    }
++
+ private:
+     // note: accessing these fields outside of this class is not thread-safe
+     // use server_context methods instead
+@@ -1116,6 +1134,9 @@ private:
+     // the HTTP threads (admission control), so they never read the slot state directly
+     std::atomic<int32_t> n_processing_slots{0};
+ 
++    // number of slots prefilling a long prompt, published like n_processing_slots
++    std::atomic<int32_t> n_long_prefill_slots_pub{0};
++
+     int trace = 0;        // env: LLAMA_TRACE
+     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
+     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
+@@ -1549,7 +1570,7 @@ private:
+             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
+ 
+             slot.callback_on_release = [this](int id_slot) {
+-                queue_tasks.pop_deferred_task(id_slot);
++                retry_deferred(id_slot);
+             };
+ 
+             slot.callback_on_reset = [this](const server_slot & slot) {
+@@ -2684,6 +2705,80 @@ private:
+         return free_slots;
+     }
+ 
++    // a task whose prompt is at least n_long_prefill_tokens counts as long
++    bool is_long_prefill(const server_task & task) const {
++        if (params_base.n_long_prefill_tokens <= 0) {
++            return false;
++        }
++        if (task.type == SERVER_TASK_TYPE_TTS) {
++            // TTS prefills its input text, task.tokens is empty: count the tokens of the
++            // input text. Approximate: some TTS models add a speaker prefix and system prompt,
++            // so a prompt just below T can prefill slightly more than T tokens
++            const std::string & text = task.tts_inp.prompt_str;
++            const int32_t n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), nullptr, 0, false, false);
++            return (n < 0 ? -n : n) >= params_base.n_long_prefill_tokens;
++        }
++        return (int32_t) task.tokens.size() >= params_base.n_long_prefill_tokens;
++    }
++
++    // slots currently processing the prompt of a long task
++    int32_t n_long_prefill_slots() const {
++        int32_t n = 0;
++        for (const auto & slot : slots) {
++            if (!slot.is_processing() || !slot.task) {
++                continue;
++            }
++            if (slot.state != SLOT_STATE_STARTED && slot.state != SLOT_STATE_PROCESSING_PROMPT) {
++                continue;
++            }
++            n += is_long_prefill(*slot.task) ? 1 : 0;
++        }
++        return n;
++    }
++
++    // whether a deferred task may start now, the long prefill cap is the only reason to hold it back
++    bool can_start_now(const server_task & task) {
++        // slot save/restore/erase name their slot in slot_action, not in id_slot
++        const bool is_slot_action = task.type == SERVER_TASK_TYPE_SLOT_SAVE ||
++                                    task.type == SERVER_TASK_TYPE_SLOT_RESTORE ||
++                                    task.type == SERVER_TASK_TYPE_SLOT_ERASE;
++        const int id_target = is_slot_action ? task.slot_action.id_slot : task.id_slot;
++        if (id_target != -1) {
++            const server_slot * slot = get_slot_by_id(id_target);
++            if (slot && slot->is_processing()) {
++                return false;
++            }
++        }
++        if (params_base.n_max_long_prefill <= 0 || !is_long_prefill(task)) {
++            return true;
++        }
++        return n_long_prefill_slots() < params_base.n_max_long_prefill;
++    }
++
++    // move one deferred task to the main queue, skipping tasks that cannot start yet
++    void retry_deferred(int id_slot) {
++        if (params_base.n_max_long_prefill <= 0) {
++            queue_tasks.pop_deferred_task(id_slot);
++            return;
++        }
++        // a shared-prefix child held by the cap may start now (it already has the prefix)
++        for (auto & slot : slots) {
++            if (slot.state == SLOT_STATE_WAIT_OTHER && slot.shared_copied && slot.task &&
++                    (!is_long_prefill(*slot.task) || n_long_prefill_slots() < params_base.n_max_long_prefill)) {
++                slot.state = SLOT_STATE_STARTED;
++            }
++        }
++        queue_tasks.pop_deferred_task(id_slot, [this](const server_task & task) {
++            if (!can_start_now(task)) {
++                return false;
++            }
++            // only promote what can actually be launched, else it is deferred again every
++            // loop iteration while the other slots are busy
++            const size_t n_needed = task.is_parent() ? task.child_tasks.size() + 1 : 1;
++            return get_free_slots(n_needed, -1).size() >= n_needed;
++        });
++    }
++
+     // launch multiple slots for parent + child tasks
+     bool launch_slots_with_parent_task(server_slot & parent_slot, std::vector<server_slot *> & child_slots, server_task && parent_task) {
+         GGML_ASSERT(!parent_slot.is_processing());
+@@ -3052,6 +3147,14 @@ private:
+ 
+                     const int id_task = task.id;
+ 
++                    // cap the slots that prefill long prompts at the same time; short tasks are never held
++                    if (params_base.n_max_long_prefill > 0 && is_long_prefill(task) &&
++                            n_long_prefill_slots() >= params_base.n_max_long_prefill) {
++                        SRV_DBG("long prefill limit reached (%d), defer task, id_task = %d\n", params_base.n_max_long_prefill, id_task);
++                        queue_tasks.defer(std::move(task));
++                        break;
++                    }
++
+                     server_slot * slot = get_available_slot(task);
+ 
+                     //
+@@ -3202,9 +3305,10 @@ private:
+ 
+                     auto res = std::make_unique<server_task_result_metrics>();
+                     res->id                  = task.id;
+-                    res->n_processing_slots  = n_processing_slots;
+-                    res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
+-                    res->metrics             = metrics;
++                    res->n_processing_slots   = n_processing_slots;
++                    res->n_tasks_deferred     = queue_tasks.queue_tasks_deferred_size();
++                    res->n_long_prefill_slots = n_long_prefill_slots();
++                    res->metrics              = metrics;
+ 
+                     if (task.metrics_reset_bucket) {
+                         metrics.reset_bucket();
+@@ -3575,6 +3679,19 @@ private:
+                 }
+             }
+             n_processing_slots.store(n_processing, std::memory_order_relaxed);
++            n_long_prefill_slots_pub.store(n_long_prefill_slots(), std::memory_order_relaxed);
++        }
++
++        // retry the deferred queue on every iteration that has an idle slot: a promoted
++        // task can fail before it takes a slot (validation error, cancel), so a retry only
++        // on release or prompt completion can leave the rest of the queue stranded
++        if (params_base.n_max_long_prefill > 0 && queue_tasks.queue_tasks_deferred_size() > 0) {
++            for (const auto & slot : slots) {
++                if (!slot.is_processing()) {
++                    retry_deferred(slot.id);
++                    break;
++                }
++            }
+         }
+ 
+ #ifdef DEBUG_TIMINGS
+@@ -3743,6 +3860,9 @@ private:
+                     slot.tts.h_state_prompt.assign(h_embd, h_embd + llama_model_n_embd(model_tgt));
+                     slot.tts.h_state = slot.tts.h_state_prompt.data();
+                     slot.state = SLOT_STATE_GENERATING;
++                    if (params_base.n_max_long_prefill > 0) {
++                        retry_deferred(slot.id);
++                    }
+                 }
+                 return;
+             }
+@@ -4409,10 +4529,21 @@ private:
+                             if (other.state != SLOT_STATE_WAIT_OTHER || other.task->id_parent != slot.task->id) {
+                                 continue;
+                             }
++                            if (other.shared_copied) {
++                                // its prefix is already copied, it only waits for the cap
++                                continue;
++                            }
+                             if (is_shared_done) {
+                                 SLT_TRC(slot, " - copying shared prompt (%d tokens) to child %d\n", slot.prompt.n_tokens(), other.id);
+                                 slot.copy_prompt_to(other);
+-                                other.state = SLOT_STATE_STARTED;
++                                other.shared_copied = true;
++                                // a long child prefills its own suffix, so it obeys the cap too
++                                if (params_base.n_max_long_prefill > 0 && is_long_prefill(*other.task) &&
++                                        n_long_prefill_slots() >= params_base.n_max_long_prefill) {
++                                    SLT_TRC(other, " - long prefill limit reached (%d), child keeps waiting\n", params_base.n_max_long_prefill);
++                                } else {
++                                    other.state = SLOT_STATE_STARTED;
++                                }
+                             } else {
+                                 wait_shared = true;
+                             }
+@@ -4599,6 +4730,11 @@ private:
+                         slot.i_batch     = batch.size() - 1;
+ 
+                         slot.init_sampler();
++
++                        // the slot no longer prefills, a waiting long task may start
++                        if (params_base.n_max_long_prefill > 0) {
++                            retry_deferred(slot.id);
++                        }
+                     } else {
+                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
+                         // message or we are near the end of the prompt
+@@ -4816,7 +4952,7 @@ private:
+             if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent()) {
+                 std::vector<server_slot *> children;
+                 for (auto & other : slots) {
+-                    if (other.state == SLOT_STATE_WAIT_OTHER && slot.task->id == other.task->id_parent) {
++                    if (other.state == SLOT_STATE_WAIT_OTHER && !other.shared_copied && slot.task->id == other.task->id_parent) {
+                         children.push_back(&other);
+                     }
+                 }
+@@ -4900,6 +5036,9 @@ private:
+ 
+                 // prompt evaluated for next-token prediction
+                 slot.state = SLOT_STATE_GENERATING;
++                if (params_base.n_max_long_prefill > 0) {
++                    retry_deferred(slot.id);
++                }
+ 
+                 if (slot.can_speculate()) {
+                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+@@ -5449,18 +5588,51 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             tasks.push_back(std::move(task));
+         }
+ 
+-        // admission control, a soft bound: a request whose tasks all fit in the free slots is always admitted, even
++        // admission control, a soft bound: a request whose tasks all fit in the free slots and under the long
++        // prefill cap is always admitted, even
+         // when others wait (they may be pinned to a busy slot). Otherwise its tasks that cannot start now join the
+-        // waiting ones, and it is rejected if that leaves more than N waiting. Concurrent requests can pass the
++        // waiting ones, and it is rejected if that leaves more than N waiting. A long task held by
++        // --max-long-prefill counts as waiting even when a slot is free. Concurrent requests can pass the
+         // check together, so N can be exceeded briefly. Runs before any SSE byte, any post, any stream session.
+         if (params.n_max_queued > 0) {
+-            int32_t n_post = 0;
++            const int32_t n_free  = ctx_server.get_n_free_slots();
++            const size_t  n_waiting = queue_tasks.waiting_size();
++
++            // count the posted tasks that cannot start now: no free slot, or a long task over
++            // the --max-long-prefill cap. A long request waiting for the cap is waiting for
++            // --max-queued too, even when a slot is physically free.
++            int32_t n_free_left = n_free;
++            int32_t n_long_left = ctx_server.get_n_long_prefill_left();
++            int32_t n_post_waiting = 0;
++            if (params.n_max_long_prefill <= 0) {
++                // cap off: the --max-queued rule unchanged (posted units beyond the free slots wait)
++                int32_t n_post = 0;
++                for (const auto & task : tasks) {
++                    n_post += 1 + (int32_t) task.child_tasks.size();
++                }
++                n_post_waiting = std::max(0, n_post - n_free);
++                n_free_left = 0; // the loop below is skipped
++            }
+             for (const auto & task : tasks) {
+-                n_post += 1 + (int32_t) task.child_tasks.size();
++                if (params.n_max_long_prefill <= 0) {
++                    break;
++                }
++                const bool is_long = ctx_server.task_is_long(task);
++                // a parent and its n_cmpl children start together or wait together; only the parent
++                // prefills (the children copy its state), so the group charges the cap once
++                const int32_t n_units = 1 + (int32_t) task.child_tasks.size();
++                if (n_free_left >= n_units && (!is_long || n_long_left > 0)) {
++                    n_free_left -= n_units;
++                    if (is_long) {
++                        n_long_left--;
++                    }
++                } else {
++                    // one per group, the unit waiting_size() counts once the group is deferred
++                    n_post_waiting += 1;
++                }
+             }
+-            const int32_t n_free = ctx_server.get_n_free_slots();
+-            const size_t  n_waiting = queue_tasks.waiting_size();
+-            if (n_post > n_free && n_waiting + (size_t) (n_post - n_free) > (size_t) params.n_max_queued) {
++
++            if (n_post_waiting > 0 && n_waiting + (size_t) n_post_waiting > (size_t) params.n_max_queued) {
+                 res->headers["Retry-After"] = "1";
+                 res->error(format_error_response("server is busy, retry later", ERROR_TYPE_UNAVAILABLE));
+                 return res;
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 75daebb0..0e83cc44 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -87,27 +87,36 @@ int server_queue::get_new_id() {
+     return new_id;
+ }
+ 
+-void server_queue::pop_deferred_task(int id_slot) {
++void server_queue::pop_deferred_task(int id_slot, const std::function<bool(const server_task &)> & can_start) {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+-    if (!queue_tasks_deferred.empty()) {
++    auto it = queue_tasks_deferred.end();
++    if (can_start) {
++        // strict FIFO among the tasks that may start, so an ineligible task never blocks the queue
++        // and tasks of the same class keep their order
++        for (auto it_cur = queue_tasks_deferred.begin(); it_cur != queue_tasks_deferred.end(); ++it_cur) {
++            if (can_start(*it_cur)) {
++                it = it_cur;
++                break;
++            }
++        }
++    } else {
+         // try to find a task that uses the specified slot
+-        bool found = false;
+-        for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+-            if (it->id_slot == id_slot) {
+-                QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
+-                queue_tasks.emplace_front(std::move(*it));
+-                queue_tasks_deferred.erase(it);
+-                found = true;
++        for (auto it_cur = queue_tasks_deferred.begin(); it_cur != queue_tasks_deferred.end(); ++it_cur) {
++            if (it_cur->id_slot == id_slot) {
++                it = it_cur;
+                 break;
+             }
+         }
+-        // if not tasks found using the slot, just pop the first deferred task (default behavior)
+-        if (!found) {
+-            QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
+-            queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
+-            queue_tasks_deferred.pop_front();
++        // if no task uses the slot, just pop the first deferred task (default behavior)
++        if (it == queue_tasks_deferred.end() && !queue_tasks_deferred.empty()) {
++            it = queue_tasks_deferred.begin();
+         }
+     }
++    if (it != queue_tasks_deferred.end()) {
++        QUE_DBG("pop deferred task, id_task = %d\n", it->id);
++        queue_tasks.emplace_front(std::move(*it));
++        queue_tasks_deferred.erase(it);
++    }
+     time_last_task = ggml_time_ms();
+     condition_tasks.notify_one();
+ }
+diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
+index 20b6ed17..5b5a2836 100644
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -64,7 +64,8 @@ public:
+ 
+     // Call when the state of one slot is changed, it will move one task from deferred to main queue
+     // prioritize tasks that use the specified slot (otherwise, pop the first deferred task)
+-    void pop_deferred_task(int id_slot);
++    // can_start, if set, must return true for a task to be popped, ineligible tasks keep their place
++    void pop_deferred_task(int id_slot, const std::function<bool(const server_task &)> & can_start = {});
+ 
+     // if sleeping, request exiting sleep state and wait until it is done
+     // returns immediately if not sleeping
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index be3bc539..29258a3c 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -1627,6 +1627,10 @@ std::string server_task_result_metrics::to_metrics() {
+             "requests_deferred",
+             "Number of requests deferred",
+             (double) n_tasks_deferred
++        }, {
++            "long_prefill_slots",
++            "Number of slots prefilling a long prompt",
++            (double) n_long_prefill_slots
+         }, {
+             "n_busy_slots_per_decode",
+             "Average number of busy slots per llama_decode() call",
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 6d550d10..a084e4f8 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -616,6 +616,7 @@ struct server_task_result_metrics : server_task_result {
+     // these are immediate stats, not accumulated (server_metrics is cumulative)
+     int n_processing_slots = 0;
+     int n_tasks_deferred = 0;
++    int n_long_prefill_slots = 0;
+ 
+     server_metrics metrics;
+ 
+diff --git a/tools/server/tests/unit/test_max_long_prefill.py b/tools/server/tests/unit/test_max_long_prefill.py
+new file mode 100644
+index 00000000..1e5f5277
+--- /dev/null
++++ b/tools/server/tests/unit/test_max_long_prefill.py
+@@ -0,0 +1,149 @@
++import threading
++import time
++
++import pytest
++
++from utils import *
++
++server: ServerProcess
++
++# comfortably above long_prefill_tokens, still small for a per-slot context
++LONG_PROMPT = "The quick brown fox jumps over the lazy dog. " * 20
++
++
++@pytest.fixture(autouse=True)
++def create_server():
++    global server
++    server = ServerPreset.tinyllama2()
++    server.n_slots = 1
++    server.n_ctx = 1024
++    server.n_predict = 64
++    server.max_long_prefill = 1
++    server.long_prefill_tokens = 32
++    server.server_metrics = True
++
++
++def get_gauge(server: ServerProcess, name: str) -> float:
++    res = server.make_request("GET", "/metrics")
++    assert res.status_code == 200
++    for line in res.body.splitlines():
++        if line.startswith(name + " "):
++            return float(line.split(" ", 1)[1])
++    raise AssertionError(f"metric {name} not found")
++
++
++def test_long_prefill_is_capped_and_does_not_starve():
++    global server
++    server.n_slots = 2
++    server.n_ctx = 2048
++    # more prefill steps, so the second long task is observably deferred
++    server.n_batch = 8
++    server.start()
++
++    results = {}
++
++    def run(name: str):
++        try:
++            results[name] = server.make_request("POST", "/completion", data={
++                "prompt": LONG_PROMPT,
++                "n_predict": 8,
++            })
++        except Exception as e:  # the server is stopped at the end of the test
++            results[name] = e
++
++    threads = [threading.Thread(target=run, args=(f"long{i}",)) for i in range(2)]
++    max_seen = 0
++    saw_deferred = False
++    try:
++        for t in threads:
++            t.start()
++        while any(t.is_alive() for t in threads):
++            gauge = get_gauge(server, "llamacpp:long_prefill_slots")
++            deferred = get_gauge(server, "llamacpp:requests_deferred")
++            max_seen = max(max_seen, gauge)
++            # a long task is held while another one prefills
++            if gauge >= 1 and deferred >= 1:
++                saw_deferred = True
++            time.sleep(0.02)
++    finally:
++        for t in threads:
++            t.join(timeout=60)
++        server.stop()
++
++    # at most one slot may prefill a long prompt at a time: with the cap disabled the
++    # two long prompts would prefill together and the gauge would reach 2
++    assert max_seen <= 1, f"two long prefills overlapped, max gauge = {max_seen}"
++    # and the second one really waited, rather than both being short or both instant
++    assert saw_deferred, "no sample showed a long task deferred while another one prefilled"
++    # every task eventually runs: none starves behind the cap
++    for name, res in results.items():
++        assert not isinstance(res, Exception), f"{name} failed: {res}"
++        assert res.status_code == 200
++
++
++def test_short_task_is_not_held_by_long_prefill():
++    global server
++    server.n_slots = 2
++    server.n_ctx = 2048
++    # a tiny batch makes the long prefill last long enough to observe
++    server.n_batch = 2
++    server.start()
++
++    long_prompt = LONG_PROMPT * 4
++    long_done = threading.Event()
++
++    def run_long():
++        try:
++            for _ in server.make_stream_request("POST", "/completion", data={
++                "prompt": long_prompt,
++                "stream": True,
++                "n_predict": 4096,
++            }):
++                pass
++        except Exception:
++            pass  # the server is stopped while this is still running
++        finally:
++            long_done.set()
++
++    t_long = threading.Thread(target=run_long)
++    t_long.start()
++    samples = []
++    stop_monitor = threading.Event()
++
++    def monitor():
++        while not stop_monitor.is_set():
++            try:
++                samples.append((time.time(), get_gauge(server, "llamacpp:long_prefill_slots")))
++            except Exception:
++                return
++            time.sleep(0.01)
++
++    try:
++        deadline = time.time() + 30
++        while get_gauge(server, "llamacpp:long_prefill_slots") < 1:
++            assert time.time() < deadline, "the long request never started prefilling"
++            time.sleep(0.01)
++
++        t_monitor = threading.Thread(target=monitor)
++        t_monitor.start()
++
++        t0 = time.time()
++        # a short prompt is below the threshold, so the long prefill rule must not hold it
++        res = server.make_request("POST", "/completion", data={"prompt": "Hello", "n_predict": 8})
++        t1 = time.time()
++        # the long request must still be prefilling when the short one has completed, else the short
++        # request may have waited through the whole long prefill
++        assert get_gauge(server, "llamacpp:long_prefill_slots") == 1, \
++            "the long prefill had ended before the short request completed"
++
++        stop_monitor.set()
++        t_monitor.join(timeout=5)
++
++        assert res.status_code == 200
++        assert not long_done.is_set(), "the long request finished before the short one"
++        # the short request ran while a long prefill occupied the other slot
++        assert any(t0 <= ts <= t1 and gauge == 1 for ts, gauge in samples), \
++            "no sample showed the long prefill running during the short request"
++    finally:
++        server.stop()
++        t_long.join(timeout=10)
+diff --git a/tools/server/tests/utils.py b/tools/server/tests/utils.py
+index 5f3f7c2c..099adaa5 100644
+--- a/tools/server/tests/utils.py
++++ b/tools/server/tests/utils.py
+@@ -83,6 +83,8 @@ class ServerProcess:
+     cache_prompt: bool | None = None
+     n_slots: int | None = None
+     max_queued: int | None = None
++    max_long_prefill: int | None = None
++    long_prefill_tokens: int | None = None
+     ctk: str | None = None
+     ctv: str | None = None
+     ctkd: str | None = None
+@@ -241,6 +243,10 @@ class ServerProcess:
+             server_args.extend(["--parallel", self.n_slots])
+         if self.max_queued is not None:
+             server_args.extend(["--max-queued", self.max_queued])
++        if self.max_long_prefill is not None:
++            server_args.extend(["--max-long-prefill", self.max_long_prefill])
++        if self.long_prefill_tokens is not None:
++            server_args.extend(["--long-prefill-tokens", self.long_prefill_tokens])
+         if self.ctk:
+             server_args.extend(["-ctk", self.ctk])
+         if self.ctv:
+-- 
+2.56.1.windows.1
+

@@ -1,0 +1,11 @@
+key	hf_repo	file	sha256	size_bytes	notes
+qwen3-8b-q4km	Qwen/Qwen3-8B-GGUF	Qwen3-8B-Q4_K_M.gguf	d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785	5027783488	does not fit in 4 GB
+llama31-8b-q4km	bartowski/Meta-Llama-3.1-8B-Instruct-GGUF	Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf	7b064f5842bf9532c91456deda288a1b672397a54fa729aa665952863033557c	4920739232	does not fit in 4 GB
+qwen3-4b-q4km	Qwen/Qwen3-4B-GGUF	Qwen3-4B-Q4_K_M.gguf	7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5	2497280256	chat and batch profiles
+gemma3-1b-q4km	ggml-org/gemma-3-1b-it-GGUF	gemma-3-1b-it-Q4_K_M.gguf	8ccc5cd1f1b3602548715ae25a66ed73fd5dc68a210412eea643eb20eb75a135	806058240	small profile
+qwen3-30b-a3b-q4km	Qwen/Qwen3-30B-A3B-GGUF	Qwen3-30B-A3B-Q4_K_M.gguf	0d003f6662faee786ed5da3e31b29c978de5ae5d275c8794c606a7f3c01aa8f5	18556685824	MoE, 3B active; experts in system RAM
+qwen3-0.6b-q8	Qwen/Qwen3-0.6B-GGUF	Qwen3-0.6B-Q8_0.gguf	9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031	639446688	draft model for Qwen3 speculative decoding
+llama32-1b-q8	bartowski/Llama-3.2-1B-Instruct-GGUF	Llama-3.2-1B-Instruct-Q8_0.gguf	432f310a77f4650a88d0fd59ecdd7cebed8d684bafea53cbff0473542964f0c3	1321083008	draft model for Llama-3.1-8B speculative decoding
+gemma2-2b-q4km	bartowski/gemma-2-2b-it-GGUF	gemma-2-2b-it-Q4_K_M.gguf	e0aee85060f168f0f2d8473d7ea41ce2f3230c1bc1374847505ea599288a7787	1708582752	correctness matrix (gemma2)
+phi35-mini-q4km	bartowski/Phi-3.5-mini-instruct-GGUF	Phi-3.5-mini-instruct-Q4_K_M.gguf	e4165e3a71af97f1b4820da61079826d8752a2088e313af0c7d346796c38eff5	2393232672	correctness matrix (phi3)
+ministral3-3b-q4km	mistralai/Ministral-3-3B-Instruct-2512-GGUF	Ministral-3-3B-Instruct-2512-Q4_K_M.gguf	9ed150d4367e68df0ac8e1540f6ddc65b42d0ee26378329d1ecbca60f93fc5f8	2147023008	correctness matrix (mistral3)

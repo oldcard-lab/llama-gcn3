@@ -1,0 +1,363 @@
+From 0617ea449e46c3dca7805409005a17cba6b1a9d8 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 08:57:15 -0600
+Subject: [PATCH] opencl: GCN prompt GEMM for q4_K (bank-swizzled, float4 LDS
+ reads)
+
+AMD-only kernel_mul_mm_q4_k_f32_gcn: 256 threads, 4x4 micro-tile, k-major tiles padded to 68 floats
+so stores and float4 reads are LDS-conflict-free, and the q4_K scale/min decoded once per row per
+32-weight step into LDS instead of once per 4 weights. Radeon 530: Qwen3-4B pp512 33.9 -> 35.8 t/s;
+MUL_MAT q4_K 115/115 against the CPU. Drafted by GLM-5.3 (OpenCode Go), reviewed by Claude.
+
+Assisted-by: GLM-5.3 via OpenCode Go (first draft)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-opencl/CMakeLists.txt           |   1 +
+ ggml/src/ggml-opencl/ggml-opencl.cpp          |  27 +-
+ .../kernels/mul_mm_q4_k_f32_gcn.cl            | 270 ++++++++++++++++++
+ 3 files changed, 295 insertions(+), 3 deletions(-)
+ create mode 100644 ggml/src/ggml-opencl/kernels/mul_mm_q4_k_f32_gcn.cl
+
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index cdf4a5d..e13f6f9 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -251,6 +251,7 @@ set(GGML_OPENCL_KERNELS
+     mul_mm_q8_0_f32_l4_lm
+     mul_mm_iq4_nl_f32_l4_lm
+     mul_mm_q4_k_f32_l4_lm
++    mul_mm_q4_k_f32_gcn
+     mul_mm_q5_k_f32_l4_lm
+     mul_mm_q6_k_f32_l4_lm
+     gemv_noshuffle_q1_0_f32
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 00a2ee3..5843396 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1231,6 +1231,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mm_q5_1_f32_l4_lm;
+     cl_kernel kernel_mul_mm_q8_0_f32_l4_lm;
+     cl_kernel kernel_mul_mm_q4_k_f32_l4_lm;
++    cl_kernel kernel_mul_mm_q4_k_f32_gcn = nullptr;   // AMD GCN only: bank-swizzled 256-thread q4_K prompt GEMM
+     cl_kernel kernel_mul_mm_q5_k_f32_l4_lm;
+     cl_kernel kernel_mul_mm_q6_k_f32_l4_lm;
+     cl_kernel kernel_mul_mm_iq4_nl_f32_l4_lm;
+@@ -3964,6 +3965,23 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         GGML_LOG_CONT(".");
+     }
+ 
++    // mul_mm_q4_k_f32_gcn (AMD GCN only)
++    if (backend_ctx->gpu_family == GPU_FAMILY::AMD) {
++#ifdef GGML_OPENCL_EMBED_KERNELS
++        const std::string kernel_src {
++            #include "mul_mm_q4_k_f32_gcn.cl.h"
++        };
++#else
++        const std::string kernel_src = read_file("mul_mm_q4_k_f32_gcn.cl");
++#endif
++        cl_program prog =
++            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
++
++        CL_CHECK((backend_ctx->kernel_mul_mm_q4_k_f32_gcn = clCreateKernel(prog, "kernel_mul_mm_q4_k_f32_gcn", &err), err));
++        CL_CHECK(clReleaseProgram(prog));
++        GGML_LOG_CONT(".");
++    }
++
+     // mul_mm_q6_k_f32_l4_lm
+     {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+@@ -32964,9 +32982,12 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                     break;
+                 }
+ 
+-                kernel = backend_ctx->kernel_mul_mm_q4_k_f32_l4_lm;
+-                // (BM*BN)/(TM*TN): Intel uses an 8x8 microtile (WG=64), others 4x8 (WG=128)
+-                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : 128;
++                const bool use_gcn = backend_ctx->gpu_family == GPU_FAMILY::AMD;
++                kernel = use_gcn ? backend_ctx->kernel_mul_mm_q4_k_f32_gcn
++                                 : backend_ctx->kernel_mul_mm_q4_k_f32_l4_lm;
++                // (BM*BN)/(TM*TN): Intel uses an 8x8 microtile (WG=64), others 4x8 (WG=128);
++                // the GCN kernel uses a 4x4 microtile with a 256-thread work-group.
++                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : (use_gcn ? 256 : 128);
+ 
+                 int batch_stride_a = ne00*ne01;
+                 int batch_stride_b = ne10*ne11;
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_q4_k_f32_gcn.cl b/ggml/src/ggml-opencl/kernels/mul_mm_q4_k_f32_gcn.cl
+new file mode 100644
+index 0000000..bc49e81
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/mul_mm_q4_k_f32_gcn.cl
+@@ -0,0 +1,270 @@
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++
++// kernel_mul_mm_q4_k_f32_gcn
++//
++// AMD-GCN-only prompt-processing GEMM: q4_K weights (backend "flat" SOA layout) x f32
++// activations. Same argument list and dst layout as kernel_mul_mm_q4_k_f32_l4_lm.
++// Built and dispatched only for gpu_family == AMD (GCN3 / gfx802: wave64, 32 LDS banks,
++// max work-group 256, no subgroup extensions usable from OpenCL C).
++//
++// Fixes the three l4_lm defects on GCN:
++//
++//  1. LDS bank conflicts on the tile stores. l4_lm stores with row stride 64 floats, so
++//     64 % 32 == 0 makes every lane of a half-wave hit the same bank. Here the tiles are
++//     k-major with a +4-float pad: buf_a[k * 68 + m], buf_b[k * 68 + n].
++//     Scalar store of value (k, m) by lane (loadr = tid/32, loadc = tid%32), component c:
++//       bank = ((4*loadr + c)*68 + loadc + l) % 32
++//            = (16*loadr + 4c + loadc + l) % 32        (68 = 4 mod 32)
++//     For a fixed (c, l) the 32 lanes of a half-wave have loadc = 0..31 and loadr fixed
++//     (loadc spans a whole half-wave because the load mapping puts the row index in the
++//     low tid bits), so they hit all 32 banks exactly once: conflict-free. The 4-component
++//     store sequence and both l-halves only shift the constant (4c + l).
++//
++//  2. One-float-at-a-time LDS reads in the inner loop. The +4 pad keeps every tile row
++//     16-byte aligned (68 floats = 272 B), so the compute loop reads whole float4s:
++//       A: (local float4 *)buf_a + 17*i + th_r   (m = 4*th_r .. +4)
++//       B: (local float4 *)buf_b + 17*i + th_c   (n = 4*th_c .. +4)
++//     A read, wave = 64 lanes (th_r = tid%16, th_c = tid/16): lanes 0..7 read float4
++//     indices 17i+0..7 -> banks (4i + 0,4,...,28) mod 32 = all 32 banks once; lanes 8..15
++//     the complementary 32; lanes 16..63 repeat addresses already served (broadcast).
++//     B read: 4 distinct float4 per wave, 16-way broadcast. Both conflict-free.
++//     Per thread and BK step this is 2 x 32 ds_read_b128 vs l4_lm's 12 x 32 ds_read_b32,
++//     with the same FMA count per thread (256 threads at TM=TN=4 instead of 128 at 4x8).
++//
++//  3. Per-4-weight scale decode. l4_lm extracts the 6-bit scale/min from the 12 packed
++//     bytes for every uchar4. Here threads 0..63 decode their tile row's (scale, min)
++//     once per BK step (a BK step is exactly one 32-weight q4_K sub-block, whose scale
++//     group is uniform across the tile), fold in the per-superblock d/dmin, and park the
++//     two floats in buf_sa[row]; the 8 loader threads of the row share them via LDS
++//     broadcast. ~15 instructions per row per step instead of ~15 per thread per step.
++//
++// Work-group: 256 threads (4 waves -> all 4 SIMDs of a CU busy even though the 17.9 KB
++// LDS tile only admits one work-group per CU). Tile BM=BN=64, BK=32, micro-tile TM=TN=4.
++//
++// Bounds: ne01 and ne11 need not be multiples of 64 (A/B rows/cols are zero-filled, the
++// dst store is guarded). ne00 is a multiple of 256 (q4_K superblock), hence of BK.
++//
++// LDS budget: buf_a 32*68*4 = 8704 B, buf_b 8704 B, buf_sa 64*8 = 512 B -> 17920 B.
++// VGPR budget: 16 accumulators + 2 float4 tile caches + ~20 indices/addresses/temporaries
++// -> estimated 56-76, below the 84 that still allows 3 waves/SIMD.
++
++#define BM 64
++#define BN 64
++#define BK 32
++#define TM 4
++#define TN 4
++
++// +4 keeps 16-byte alignment of every tile row (68 % 4 == 0) and swizzles banks (68 % 32 == 4).
++#define BM_PAD (BM + 4)
++#define BN_PAD (BN + 4)
++
++kernel void kernel_mul_mm_q4_k_f32_gcn(
++    global uchar4 * src0_q,
++    global uchar  * src0_s,
++    global half   * src0_d,
++    global half   * src0_dm,
++    global float4 * src1,
++    ulong offset1,
++    global float  * dst,
++    ulong offsetd,
++
++    int ne00,
++    int ne01,
++    int ne02,
++    int ne11,
++    int ne12,
++
++    int stride_a,
++    int stride_b,
++    int stride_d,
++
++    int batch_stride_a,
++    int batch_stride_b,
++    int batch_stride_d,
++
++    int r2,
++    int r3
++) {
++    src1 = (global float4*)((global char*)src1 + offset1);
++    dst  = (global float *)((global char*)dst  + offsetd);
++
++    // k-major tiles: buf_a[k * BM_PAD + m] holds weight (row m, k-offset block+k).
++    local float  buf_a[BK * BM_PAD];
++    local float  buf_b[BK * BN_PAD];
++    local float2 buf_sa[BM];        // per tile row: (d*sc, -dmin*m) of this BK step's sub-block
++
++    const int batch_idx = get_global_id(2);
++
++    const int i13 = batch_idx / ne12;
++    const int i12 = batch_idx % ne12;
++
++    const int i03 = i13 / r3;
++    const int i02 = i12 / r2;
++
++    const int batch_idx_a = i03 * ne02 + i02;
++
++    const int ir = get_group_id(0);
++    const int ic = get_group_id(1);
++
++    const int tid = get_local_id(0);
++
++    // Compute mapping: 256 = (BM/TM) * (BN/TN) threads, each owns a 4x4 micro-tile.
++    const int th_r = tid % (BM / TM);   // 0..15: micro-tile row group
++    const int th_c = tid / (BM / TM);   // 0..15: micro-tile col group
++
++    // Load mapping (row index in the low tid bits, unlike l4_lm): 8 k-chunks x 32
++    // rows/cols; the l-loop's two halves cover the 64-wide tile.
++    const int loadr = tid / 32;         // 0..7: 4-weight chunk within the BK step
++    const int loadc = tid % 32;         // 0..31: row/col within the tile half
++
++    // Row/col bases in units of 4 weights (src0_q nibble units) / float4s (src1).
++    // pos_a accumulates BK/4 units per BK step like l4_lm's LOAD_VEC_A=4 arithmetic.
++    int pos_a = (batch_idx_a * batch_stride_a + ir * BM * stride_a) / 4;
++    int pos_b = (batch_idx   * batch_stride_b + ic * BN * stride_b) / 4;
++
++    float sums[TM * TN];
++
++    for (int i = 0; i < TM * TN; i++) {
++        sums[i] = 0.0f;
++    }
++
++    for (int block = 0; block < ne00; block += BK) {
++        // ---- scale decode: one thread per tile row, once per BK step ----
++        // A BK step covers exactly one 32-weight q4_K sub-block; its scale group
++        // is = (idx >> 3) & 7 is uniform across rows for this step.
++        if (tid < BM) {
++            if (ir * BM + tid < ne01) {
++                const int idx = pos_a + tid * stride_a / 4;
++                const int ib  = idx >> 6;              // superblock (256 weights = 64 units)
++                const int is  = (idx >> 3) & 7;        // scale group of this sub-block
++
++                global uchar * scales = src0_s + ib * 12;
++
++                // 6-bit scale/min unpack, same bit positions as l4_lm.
++                int scidx0     = (is < 4) ? is : (is + 4);
++                int scidx1     = (is < 4) ? is : (is - 4);
++                int scidxmask1 = (is < 4) ? 0x30 : 0xC0;
++                int scidxshift1 = (is < 4) ? 0 : 2;
++                int mbidx0     = is + 4;
++                int mbidx1     = (is < 4) ? is + 4 : is;
++                int mbidxmask0 = (is < 4) ? 0xF : 0xF0;
++                int mbidxshift0 = (is < 4) ? 0 : 4;
++                int mbidxmask1 = (is < 4) ? 0x30 : 0xC0;
++                int mbidxshift1 = (is < 4) ? 0 : 2;
++
++                uchar sc    = (uchar)(((scales[scidx0] & 0xF) | ((scales[scidx1] & scidxmask1) >> scidxshift1)) & 0x3F);
++                uchar mbyte = (uchar)((((scales[mbidx0] & mbidxmask0) >> mbidxshift0) | ((scales[mbidx1] & mbidxmask1) >> mbidxshift1)) & 0x3F);
++
++                float d = convert_float(src0_d[ib])  * (float)sc;
++                float m = -convert_float(src0_dm[ib]) * (float)mbyte;
++
++                buf_sa[tid] = (float2)(d, m);
++            }
++        }
++
++        // Makes buf_sa visible to the loader threads and protects buf_a/buf_b of the
++        // previous step (everyone finished the compute loop before reaching this).
++        barrier(CLK_LOCAL_MEM_FENCE);
++
++        // ---- A tile: q4_K nibbles -> f32 ----
++        for (int l = 0; l < BM; l += 32) {
++            const int row = loadc + l;
++
++            if (ir * BM + row < ne01) {
++                // idx counts 4-weight units from the tensor start (l4_lm arithmetic):
++                // superblock = idx/64, unit-in-superblock u = idx%64 with
++                //   byte chunk 32*(u>>4) + 4*(u&7), nibble (u>>3)&1, sub-block u>>3.
++                const int idx = pos_a + row * stride_a / 4 + loadr;
++                const int u   = idx & 63;
++                const int ib  = idx >> 6;
++
++                global uchar4 * qs = src0_q + ib * 32 + ((u >> 4) << 3) + (u & 7);
++                const uchar4 q = *qs;
++                const int sh = ((u >> 3) & 1) << 2;
++
++                const float4 qf = convert_float4((uchar4)((q.s0 >> sh) & 0xF,
++                                                           (q.s1 >> sh) & 0xF,
++                                                           (q.s2 >> sh) & 0xF,
++                                                           (q.s3 >> sh) & 0xF));
++                const float2 sa = buf_sa[row];
++                const float4 v  = qf * sa.s0 + sa.s1;
++
++                buf_a[(loadr * 4 + 0) * BM_PAD + row] = v.s0;
++                buf_a[(loadr * 4 + 1) * BM_PAD + row] = v.s1;
++                buf_a[(loadr * 4 + 2) * BM_PAD + row] = v.s2;
++                buf_a[(loadr * 4 + 3) * BM_PAD + row] = v.s3;
++            } else {
++                buf_a[(loadr * 4 + 0) * BM_PAD + row] = 0.0f;
++                buf_a[(loadr * 4 + 1) * BM_PAD + row] = 0.0f;
++                buf_a[(loadr * 4 + 2) * BM_PAD + row] = 0.0f;
++                buf_a[(loadr * 4 + 3) * BM_PAD + row] = 0.0f;
++            }
++        }
++
++        // ---- B tile: f32 activations, 4 consecutive k per thread ----
++        for (int l = 0; l < BN; l += 32) {
++            const int col = loadc + l;
++
++            if (ic * BN + col < ne11) {
++                const int   idx = pos_b + col * stride_b / 4 + loadr;
++                const float4 y  = src1[idx];
++
++                buf_b[(loadr * 4 + 0) * BN_PAD + col] = y.s0;
++                buf_b[(loadr * 4 + 1) * BN_PAD + col] = y.s1;
++                buf_b[(loadr * 4 + 2) * BN_PAD + col] = y.s2;
++                buf_b[(loadr * 4 + 3) * BN_PAD + col] = y.s3;
++            } else {
++                buf_b[(loadr * 4 + 0) * BN_PAD + col] = 0.0f;
++                buf_b[(loadr * 4 + 1) * BN_PAD + col] = 0.0f;
++                buf_b[(loadr * 4 + 2) * BN_PAD + col] = 0.0f;
++                buf_b[(loadr * 4 + 3) * BN_PAD + col] = 0.0f;
++            }
++        }
++
++        barrier(CLK_LOCAL_MEM_FENCE);
++
++        pos_a += BK / 4;
++        pos_b += BK / 4;
++
++        // ---- 32 k-steps of 16 FMAs on float4 tile caches ----
++        local float4 * pa = (local float4 *) buf_a + th_r;
++        local float4 * pb = (local float4 *) buf_b + th_c;
++
++        for (int i = 0; i < BK; i++, pa += BM_PAD / 4, pb += BN_PAD / 4) {
++            const float4 av = *pa;
++            const float4 bv = *pb;
++
++            sums[ 0] = mad(av.s0, bv.s0, sums[ 0]);
++            sums[ 1] = mad(av.s0, bv.s1, sums[ 1]);
++            sums[ 2] = mad(av.s0, bv.s2, sums[ 2]);
++            sums[ 3] = mad(av.s0, bv.s3, sums[ 3]);
++            sums[ 4] = mad(av.s1, bv.s0, sums[ 4]);
++            sums[ 5] = mad(av.s1, bv.s1, sums[ 5]);
++            sums[ 6] = mad(av.s1, bv.s2, sums[ 6]);
++            sums[ 7] = mad(av.s1, bv.s3, sums[ 7]);
++            sums[ 8] = mad(av.s2, bv.s0, sums[ 8]);
++            sums[ 9] = mad(av.s2, bv.s1, sums[ 9]);
++            sums[10] = mad(av.s2, bv.s2, sums[10]);
++            sums[11] = mad(av.s2, bv.s3, sums[11]);
++            sums[12] = mad(av.s3, bv.s0, sums[12]);
++            sums[13] = mad(av.s3, bv.s1, sums[13]);
++            sums[14] = mad(av.s3, bv.s2, sums[14]);
++            sums[15] = mad(av.s3, bv.s3, sums[15]);
++        }
++
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++
++    const int dr = ir * BM + th_r * TM;
++    const int dc = ic * BN + th_c * TN;
++
++    const int offsets = batch_idx * batch_stride_d;
++
++    for (int cr = 0; cr < TM; cr++) {
++        for (int cc = 0; cc < TN; cc++) {
++            if (dr + cr < ne01 && dc + cc < ne11) {
++                dst[offsets + (dc + cc) * stride_d + dr + cr] = sums[cr * TN + cc];
++            }
++        }
++    }
++}
+-- 
+2.56.1.windows.1
+

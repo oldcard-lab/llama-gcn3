@@ -1,0 +1,160 @@
+From 490c379c4c4eba74a4e6f8b6706945402b971b88 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 02:07:35 -0600
+Subject: [PATCH] opencl: GCN decode kernel for q6_K mat-vec
+
+On AMD GCN the flat q6_K mat-vec kernel used 96 VGPRs (2 waves per
+SIMD) and streamed weights at 7.3 GB/s. Add
+kernel_mul_mv_q6_K_f32_flat_gcn, built only with GGML_OPENCL_AMD_GCN and
+selected only on AMD for ne11 == 1. A 64-lane work-group computes four
+rows: 16 lanes per 256-value superblock, four superblocks in flight,
+vector loads of the same flat layout and the existing
+block_q_6_K_dot_y_flat dequantization; each lane reuses its activation
+loads for the four rows (a 27 KB y vector no longer streams once per row
+through L2). Other devices and ne11 > 1 keep the existing kernel.
+
+Radeon 530 (gfx802), gemma-3-1b Q4_K_M decode, ffn_down 1152x6912:
+901 -> 281 us median per call (7.3 -> 23.2 GB/s), 68 VGPRs, no scratch.
+test-backend-ops MUL_MAT passes.
+
+Drafted and iterated by Codex workers (gpt-6-luna) from card profiles;
+reviewed against the q6_K block format.
+
+Assisted-by: Codex gpt-6-luna (kernel draft)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp          | 11 ++-
+ .../kernels/mul_mv_q6_k_f32_flat.cl           | 84 +++++++++++++++++++
+ 2 files changed, 94 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 71fb140..ef3861d 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1122,6 +1122,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_q5_K_f32_flat;
+     cl_kernel kernel_mul_mv_q6_K_f32;
+     cl_kernel kernel_mul_mv_q6_K_f32_flat;
++    cl_kernel kernel_mul_mv_q6_K_f32_flat_gcn = nullptr;
+     cl_kernel kernel_mul_mv_mxfp4_f32, kernel_mul_mv_mxfp4_f32_flat;
+     cl_kernel kernel_mul_mv_q8_0_f32, kernel_mul_mv_q8_0_f32_flat;
+     cl_kernel kernel_mul_mv_iq4_nl_f32;
+@@ -3401,6 +3402,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             build_program_from_source(backend_ctx, kernel_src.c_str(), q6k_opts);
+ 
+         CL_CHECK((backend_ctx->kernel_mul_mv_q6_K_f32_flat = clCreateKernel(prog, "kernel_mul_mv_q6_K_f32_flat", &err), err));
++        if (backend_ctx->gpu_family == GPU_FAMILY::AMD) {
++            CL_CHECK((backend_ctx->kernel_mul_mv_q6_K_f32_flat_gcn = clCreateKernel(prog, "kernel_mul_mv_q6_K_f32_flat_gcn", &err), err));
++        }
+         CL_CHECK(clReleaseProgram(prog));
+         GGML_LOG_CONT(".");
+     }
+@@ -34715,7 +34719,12 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+ #ifdef GGML_OPENCL_SOA_Q
+             kernel = backend_ctx->kernel_mul_mv_q6_K_f32_flat;
+ 
+-            if (backend_ctx->gpu_family == INTEL) {
++            if (backend_ctx->gpu_family == GPU_FAMILY::AMD && ne11 == 1) {
++                kernel = backend_ctx->kernel_mul_mv_q6_K_f32_flat_gcn;
++                nth0 = 64;
++                nth1 = 1;
++                ndst = 4;
++            } else if (backend_ctx->gpu_family == INTEL) {
+                 nth0 = 16;
+                 nth1 = 2;
+                 ndst = 4;
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q6_k_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q6_k_f32_flat.cl
+index 2cca533..5834283 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q6_k_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q6_k_f32_flat.cl
+@@ -270,3 +270,87 @@ kernel void kernel_mul_mv_q6_K_f32_flat(
+         }
+     }
+ }
++
++#ifdef GGML_OPENCL_AMD_GCN
++#define GCN_ROWS 4
++
++kernel void kernel_mul_mv_q6_K_f32_flat_gcn(
++        global uchar * src0_ql,
++        global uchar * src0_qh,
++        global char  * src0_s,
++        global half  * src0_d,
++        global float * src1,
++        ulong offset1,
++        global float * dst,
++        ulong offsetd,
++        int ne00,
++        int ne01,
++        int ne02,
++        int ne10,
++        int ne12,
++        int ne0,
++        int ne1,
++        int r2,
++        int r3
++) {
++    src1 = (global float*)((global char*)src1 + offset1);
++    dst = (global float*)((global char*)dst + offsetd);
++
++    int nb = ne00/QK_K;
++    int first_row = get_group_id(0)*GCN_ROWS;
++    int r1 = get_group_id(1);
++    int im = get_group_id(2);
++    int i12 = im%ne12;
++    int i13 = im/ne12;
++
++    ulong offset_src0 = first_row*nb + (i12/r2)*(nb*ne01) + (i13/r3)*(nb*ne01*ne02);
++    global uchar * blk_ql = src0_ql + offset_src0*128;
++    global uchar * blk_qh = src0_qh + offset_src0*64;
++    global char * blk_scales = src0_s + offset_src0*16;
++    global half * blk_d = src0_d + offset_src0;
++    global float * yy = src1 + r1*ne10 + im*ne00*ne1;
++
++    int lane = get_sub_group_local_id();
++    int ix = lane/16;
++    int tid = lane%16;
++    int ip = tid/8;
++    int il = tid%8;
++    int l0 = 4*il;
++    int is = 8*ip + l0/16;
++    float sum[GCN_ROWS] = {0.f, 0.f, 0.f, 0.f};
++
++    for (int ib = ix; ib < nb; ib += 4) {
++        global float * y = yy + ib*QK_K + 128*ip + l0;
++        float4 y0 = vload4(0, y + 0);
++        float4 y1 = vload4(0, y + 32);
++        float4 y2 = vload4(0, y + 64);
++        float4 y3 = vload4(0, y + 96);
++#if defined(ADRENO_OLD_COMPILER)
++        for (int r = 0; r < GCN_ROWS; r++) {
++            if (first_row + r < ne01) {
++                sum[r] += block_q_6_K_dot_y_flat(
++                    blk_ql + r*nb*128, blk_qh + r*nb*64, blk_scales + r*nb*16, blk_d + r*nb,
++                    ib, ip, is, l0, 0, y0, y1, y2, y3);
++            }
++        }
++#else
++        for (int r = 0; r < GCN_ROWS; r++) {
++            if (first_row + r < ne01) {
++                sum[r] += block_q_6_K_dot_y_flat(
++                    blk_ql + r*nb*128, blk_qh + r*nb*64, blk_scales + r*nb*16, blk_d + r*nb,
++                    ib, ip, is, l0, y0, y1, y2, y3);
++            }
++        }
++#endif
++    }
++
++    for (int r = 0; r < GCN_ROWS; r++) {
++        float total = sub_group_reduce_add(sum[r]);
++        if (lane == 0 && first_row + r < ne01) {
++            dst[r1*ne0 + im*ne0*ne1 + first_row + r] = total;
++        }
++    }
++}
++
++#undef GCN_ROWS
++#endif // GGML_OPENCL_AMD_GCN
+-- 
+2.56.1.windows.1
+

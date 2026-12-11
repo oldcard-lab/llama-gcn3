@@ -1,0 +1,38 @@
+From 86a1c95d7049bb8bb2a9294d0d950ce7f87ad9cc Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:46:34 -0600
+Subject: [PATCH] opencl: honor the destination dim-0 stride in
+ kernel_cpy_f32_f32
+
+kernel_cpy_f32_f32 computes each destination row base from nb1..nb3
+but stored dst_data[i00], assuming nb0 == sizeof(float). For a permuted
+destination (test-backend-ops CPY f32 ne=[33,17,5,1] into a view with
+permute {1,0,2,3}, nb0 = 17*4) the writes landed in the wrong places
+(ERR 1.99). Step by nb0 / sizeof(float); contiguous destinations keep a
+stride of 1 and are unchanged.
+
+Upstream bug, not specific to AMD. Root cause traced by a Codex worker
+(gpt-6-luna); reviewed against kernels/cpy.cl.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit e8cc237d7a486008fda72f0dce0ef47290436f51)
+---
+ ggml/src/ggml-opencl/kernels/cpy.cl | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-opencl/kernels/cpy.cl b/ggml/src/ggml-opencl/kernels/cpy.cl
+index 18400d3..3ce5c8e 100644
+--- a/ggml/src/ggml-opencl/kernels/cpy.cl
++++ b/ggml/src/ggml-opencl/kernels/cpy.cl
+@@ -179,7 +179,7 @@ kernel void kernel_cpy_f32_f32(
+     for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+         global const float * src = (global float *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
+ 
+-        dst_data[i00] = src[0];
++        dst_data[i00 * (nb0 / sizeof(float))] = src[0];
+     }
+ }
+ 
+-- 
+2.56.1.windows.1
+

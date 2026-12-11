@@ -1,0 +1,203 @@
+From fa8d009e09c0a14e6d4136ed35340c52c18ce552 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 02:07:36 -0600
+Subject: [PATCH] opencl: GCN decode kernel for q5_0 mat-vec
+
+On AMD GCN the flat q5_0 mat-vec kernel used 113 VGPRs (2 waves per
+SIMD) and streamed weights at 8.6 GB/s; in gemma-3-1b it carries the
+1152-column FFN up/gate matrices (Q4_K needs rows that are multiples of
+256) and was 48% of decode time. Add kernel_mul_mv_q5_0_f32_flat_gcn,
+built only with GGML_OPENCL_AMD_GCN and selected only on AMD for
+ne11 == 1: a 64-lane work-group computes eight rows, each lane two of
+them from one load of the activations (16 lanes per row pair, four
+32-value blocks in flight, uchar4/float4 loads), q5_0 dequantized as
+(nibble | high bit << 4) - 16 with the high bits extracted four at a
+time, float accumulation, and the eight row sums reduced through 512
+bytes of local memory. One row per work-group was tried first and was
+slower on these short rows.
+
+Radeon 530 (gfx802), gemma-3-1b Q4_K_M decode, ffn_up/ffn_gate
+6912x1152: 639/624 -> 308/307 us median (8.6 -> 17.8 GB/s), 67 VGPRs,
+no scratch. test-backend-ops MUL_MAT passes.
+
+Drafted and iterated by Codex workers (gpt-6-luna) from card profiles;
+reviewed against the q5_0 block format. Review fixed the byte order of
+the high-bit mask (0x08040201 on little-endian).
+
+Assisted-by: Codex gpt-6-luna (kernel draft)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp          |  15 ++-
+ .../kernels/mul_mv_q5_0_f32_flat.cl           | 112 ++++++++++++++++++
+ 2 files changed, 125 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index ef3861d..206d432 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -994,6 +994,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_q4_1_f32_flat;
+     cl_kernel kernel_mul_mv_q5_0_f32;
+     cl_kernel kernel_mul_mv_q5_0_f32_flat;
++    cl_kernel kernel_mul_mv_q5_0_f32_flat_gcn = nullptr;
+     cl_kernel kernel_mul_mv_q5_1_f32;
+     cl_kernel kernel_mul_mv_q5_1_f32_flat;
+     cl_kernel kernel_convert_block_q2_K, kernel_restore_block_q2_K;
+@@ -3296,6 +3297,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+ 
+         CL_CHECK((backend_ctx->kernel_mul_mv_q5_0_f32_flat = clCreateKernel(prog, "kernel_mul_mv_q5_0_f32_flat", &err), err));
++        if (backend_ctx->gpu_family == GPU_FAMILY::AMD) {
++            CL_CHECK((backend_ctx->kernel_mul_mv_q5_0_f32_flat_gcn = clCreateKernel(prog, "kernel_mul_mv_q5_0_f32_flat_gcn", &err), err));
++        }
+         CL_CHECK(clReleaseProgram(prog));
+         GGML_LOG_CONT(".");
+     }
+@@ -33659,7 +33663,12 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+         }
+         case GGML_TYPE_Q5_0: {
+ #ifdef GGML_OPENCL_SOA_Q
+-            if (backend_ctx->gpu_family == INTEL) {
++            if (backend_ctx->gpu_family == GPU_FAMILY::AMD && ne11 == 1) {
++                nth0 = 64;
++                nth1 = 1;
++                ndst = 8;
++                kernel = backend_ctx->kernel_mul_mv_q5_0_f32_flat_gcn;
++            } else if (backend_ctx->gpu_family == INTEL) {
+                 nth0 = 16;
+                 nth1 = 1;
+                 ndst = 4;
+@@ -33671,7 +33680,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                 GGML_ASSERT(false && "TODO: Unknown GPU");
+             }
+ 
+-            kernel = backend_ctx->kernel_mul_mv_q5_0_f32_flat;
++            if (backend_ctx->gpu_family != GPU_FAMILY::AMD || ne11 != 1) {
++                kernel = backend_ctx->kernel_mul_mv_q5_0_f32_flat;
++            }
+ 
+             CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0_q5_0->qs));
+             CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_mem),   &extra0_q5_0->qh));
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl
+index 34ec133..38c7c59 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl
+@@ -241,3 +241,115 @@ kernel void kernel_mul_mv_q5_0_f32_flat(
+ 
+     mul_vec_q_n_f32_flat(src0_qs, src0_qh, src0_d, src1, dst, ne00, ne01, ne02, ne10, ne12, ne0, ne1, r2, r3);
+ }
++
++#ifdef GGML_OPENCL_AMD_GCN
++inline float4 q5_0_high_gcn(uint high, uint bit) {
++    const uint spread = ((high >> bit) & 0x0F) * 0x01010101;
++    // little-endian: .s0 is the low byte, so .s0..s3 keep bits 0..3 of the nibble (1, 2, 4, 8)
++    const uchar4 packed = as_uchar4(spread & 0x08040201);
++    return convert_float4(packed) * (float4)(16.0f, 8.0f, 4.0f, 2.0f);
++}
++
++inline float2 block_q5_0_dot_y_pair_gcn(
++        global const uchar * qs0,
++        global const uint * qh0,
++        global const half * d0,
++        global const uchar * qs1,
++        global const uint * qh1,
++        global const half * d1,
++        global const float * y,
++        int ib,
++        int lane_chunk
++) {
++    const ulong block_offset = (ulong)ib * (QK5_0 / 2) + lane_chunk * 4;
++    const uchar4 q0 = vload4(0, qs0 + block_offset);
++    const uchar4 q1 = vload4(0, qs1 + block_offset);
++    const uint high0 = qh0[ib];
++    const uint high1 = qh1[ib];
++    const uint bit = lane_chunk * 4;
++    const float4 y0 = vload4(0, y + ib * QK5_0 + bit);
++    const float4 y1 = vload4(0, y + ib * QK5_0 + 16 + bit);
++    const float4 q0_lo = convert_float4(q0 & (uchar4)(0x0F));
++    const float4 q0_hi = convert_float4(q0 >> 4);
++    const float4 q1_lo = convert_float4(q1 & (uchar4)(0x0F));
++    const float4 q1_hi = convert_float4(q1 >> 4);
++    const float dot0 = dot(y0, q0_lo + q5_0_high_gcn(high0, bit) - 16.0f) + dot(y1, q0_hi + q5_0_high_gcn(high0, bit + 16) - 16.0f);
++    const float dot1 = dot(y0, q1_lo + q5_0_high_gcn(high1, bit) - 16.0f) + dot(y1, q1_hi + q5_0_high_gcn(high1, bit + 16) - 16.0f);
++    return (float2)(d0[ib] * dot0, d1[ib] * dot1);
++}
++
++kernel void kernel_mul_mv_q5_0_f32_flat_gcn(
++        global const uchar * src0_qs,
++        global const uint  * src0_qh,
++        global const half  * src0_d,
++        global float * src1,
++        ulong offset1,
++        global float * dst,
++        ulong offsetd,
++        int ne00,
++        int ne01,
++        int ne02,
++        int ne10,
++        int ne12,
++        int ne0,
++        int ne1,
++        int r2,
++        int r3
++) {
++    src1 = (global float *)((global char *)src1 + offset1);
++    dst = (global float *)((global char *)dst + offsetd);
++
++    const int first_row = get_group_id(0) * 8;
++    const int r1 = get_group_id(1);
++    const int im = get_group_id(2);
++    const int i12 = im % ne12;
++    const int i13 = im / ne12;
++    const int nb = ne00 / QK5_0;
++    const int lane = get_sub_group_local_id();
++    const int lane_in_row = lane & 15;
++    const int first_row_pair = first_row + (lane / 16) * 2;
++    const int lane_chunk = lane_in_row & 3;
++    const int first_block = lane_in_row >> 2;
++    float sum0 = 0.0f;
++    float sum1 = 0.0f;
++    local float partial[8 * 16];
++
++    if (first_row_pair < ne01) {
++        const ulong block_base0 = (ulong)first_row_pair * nb +
++            (ulong)(i12 / r2) * nb * ne01 +
++            (ulong)(i13 / r3) * nb * ne01 * ne02;
++        const ulong block_base1 = block_base0 + (first_row_pair + 1 < ne01 ? nb : 0);
++        global const uchar * qs0 = src0_qs + block_base0 * (QK5_0 / 2);
++        global const uint * qh0 = src0_qh + block_base0;
++        global const half * d0 = src0_d + block_base0;
++        global const uchar * qs1 = src0_qs + block_base1 * (QK5_0 / 2);
++        global const uint * qh1 = src0_qh + block_base1;
++        global const half * d1 = src0_d + block_base1;
++        global const float * y = src1 + (ulong)r1 * ne10 + (ulong)im * ne00 * ne1;
++
++        for (int ib = first_block; ib < nb; ib += 4) {
++            const float2 dot = block_q5_0_dot_y_pair_gcn(qs0, qh0, d0, qs1, qh1, d1, y, ib, lane_chunk);
++            sum0 += dot.s0;
++            sum1 += dot.s1;
++        }
++    }
++
++    const int row_pair = lane / 16;
++    const int lane_in_pair = lane % 16;
++    partial[(row_pair * 2 + 0) * 16 + lane_in_pair] = sum0;
++    partial[(row_pair * 2 + 1) * 16 + lane_in_pair] = sum1;
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (lane < 8) {
++        float total = 0.0f;
++        for (int i = 0; i < 16; ++i) {
++            total += partial[lane * 16 + i];
++        }
++        const int row = first_row + lane;
++        if (row < ne01) {
++            const ulong dst_row = (ulong)r1 * ne0 + (ulong)im * ne0 * ne1 + row;
++            dst[dst_row] = total;
++        }
++    }
++}
++#endif // GGML_OPENCL_AMD_GCN
+-- 
+2.56.1.windows.1
+

@@ -1,0 +1,154 @@
+From c0fab745aff57bb12d28ae3b6aa8beb031182bcc Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 18:17:29 -0600
+Subject: [PATCH 2/4] amdkfd gfx8: Topaz kfd2kgd table with SDMA 2.4 dump
+ layout
+
+
+Assisted-by: GLM-5.3 via OpenCode Go (drafts)
+Assisted-by: SubQ Savant 1.4 (code)
+Assisted-by: Codex gpt-6.2-astra (review)
+Assisted-by: AGY gemini-4-neon-high (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h    |  5 ++
+ .../gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v8.c | 72 +++++++++++++++++++
+ drivers/gpu/drm/amd/amdkfd/kfd_device.c       |  6 +-
+ 3 files changed, 81 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h
+index 024885f..b3bf797 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h
+@@ -46,6 +46,11 @@ extern uint64_t amdgpu_amdkfd_total_mem_size;
+  */
+ extern int amdgpu_kfd_topaz;
+ 
++/* amdgpu_amdkfd_gfx_v8.c: gfx8 hook table for Topaz/Iceland, whose SDMA 2.4
++ * register layout differs from Tonga/Polaris in the hqd_sdma_dump path.
++ */
++extern const struct kfd2kgd_calls gfx_v8_topaz_kfd2kgd;
++
+ enum TLB_FLUSH_TYPE {
+ 	TLB_FLUSH_LEGACY = 0,
+ 	TLB_FLUSH_LIGHTWEIGHT,
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v8.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v8.c
+index 18fdb68..5e858ff 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v8.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v8.c
+@@ -370,6 +370,51 @@ static int kgd_hqd_sdma_dump(struct amdgpu_device *adev,
+ 	return 0;
+ }
+ 
++/*
++ * Topaz/Iceland pairs GFX 8.0 with SDMA 2.4, whose RLC0 register map
++ * (oss/oss_2_4_d.h) differs from the SDMA 3.0 map included above
++ * (oss/oss_3_0_d.h) only in this tail: DUMMY_REG sits at 0x352e,
++ * before IB_SUB_REMAIN (0x352f) and PREEMPT (0x3530), and there are no
++ * MIDCMD_DATA* / MIDCMD_CNTL registers (0x3541..0x3547 on SDMA 3.0).
++ * All other registers and fields the SDMA hooks touch, the queue
++ * spacing (RLC1 - RLC0 = 0x80) and the engine spacing
++ * (SDMA1 - SDMA0 = 0x200) are identical in both header sets.
++ */
++#define TOPAZ_SDMA_RLC0_DUMMY_REG	0x352e
++#define TOPAZ_SDMA_RLC0_PREEMPT		0x3530
++
++static int kgd_hqd_sdma_dump_topaz(struct amdgpu_device *adev,
++			     uint32_t engine_id, uint32_t queue_id,
++			     uint32_t (**dump)[2], uint32_t *n_regs)
++{
++	uint32_t sdma_offset = engine_id * SDMA1_REGISTER_OFFSET +
++		queue_id * KFD_VI_SDMA_QUEUE_OFFSET;
++	uint32_t i = 0, reg;
++#undef HQD_N_REGS
++#define HQD_N_REGS (19+4+2+3)
++
++	*dump = kmalloc_objs(**dump, HQD_N_REGS);
++	if (*dump == NULL)
++		return -ENOMEM;
++
++	for (reg = mmSDMA0_RLC0_RB_CNTL; reg <= mmSDMA0_RLC0_DOORBELL; reg++)
++		DUMP_REG(sdma_offset + reg);
++	for (reg = mmSDMA0_RLC0_VIRTUAL_ADDR; reg <= mmSDMA0_RLC0_WATERMARK;
++	     reg++)
++		DUMP_REG(sdma_offset + reg);
++	for (reg = mmSDMA0_RLC0_CSA_ADDR_LO; reg <= mmSDMA0_RLC0_CSA_ADDR_HI;
++	     reg++)
++		DUMP_REG(sdma_offset + reg);
++	for (reg = TOPAZ_SDMA_RLC0_DUMMY_REG;
++	     reg <= TOPAZ_SDMA_RLC0_PREEMPT; reg++)
++		DUMP_REG(sdma_offset + reg);
++
++	WARN_ON_ONCE(i != HQD_N_REGS);
++	*n_regs = i;
++
++	return 0;
++}
++
+ static bool kgd_hqd_is_occupied(struct amdgpu_device *adev,
+ 				uint64_t queue_address, uint32_t pipe_id,
+ 				uint32_t queue_id, uint32_t inst)
+@@ -629,3 +674,30 @@ const struct kfd2kgd_calls gfx_v8_kfd2kgd = {
+ 	.set_vm_context_page_table_base = set_vm_context_page_table_base,
+ 	.hqd_sdma_get_doorbell = kgd_hqd_sdma_get_doorbell,
+ };
++
++/*
++ * Same hook set as gfx_v8_kfd2kgd except hqd_sdma_dump, which must follow
++ * the SDMA 2.4 (Topaz/Iceland) register layout instead of SDMA 3.0/4.0.
++ * Use this table for CHIP_TOPAZ: every other hook was audited to program
++ * the same registers and fields on Topaz (GFX 8.0 + GMC 7.4 + OSS 2.4)
++ * as on Tonga/Polaris.
++ */
++const struct kfd2kgd_calls gfx_v8_topaz_kfd2kgd = {
++	.program_sh_mem_settings = kgd_program_sh_mem_settings,
++	.set_pasid_vmid_mapping = kgd_set_pasid_vmid_mapping,
++	.init_interrupts = kgd_init_interrupts,
++	.hqd_load = kgd_hqd_load,
++	.hqd_sdma_load = kgd_hqd_sdma_load,
++	.hqd_dump = kgd_hqd_dump,
++	.hqd_sdma_dump = kgd_hqd_sdma_dump_topaz,
++	.hqd_is_occupied = kgd_hqd_is_occupied,
++	.hqd_sdma_is_occupied = kgd_hqd_sdma_is_occupied,
++	.hqd_destroy = kgd_hqd_destroy,
++	.hqd_sdma_destroy = kgd_hqd_sdma_destroy,
++	.wave_control_execute = kgd_wave_control_execute,
++	.get_atc_vmid_pasid_mapping_info =
++			get_atc_vmid_pasid_mapping_info,
++	.set_scratch_backing_va = set_scratch_backing_va,
++	.set_vm_context_page_table_base = set_vm_context_page_table_base,
++	.hqd_sdma_get_doorbell = kgd_hqd_sdma_get_doorbell,
++};
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_device.c b/drivers/gpu/drm/amd/amdkfd/kfd_device.c
+index e6c429e..30945d3 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_device.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_device.c
+@@ -49,6 +49,7 @@ static int kfd_locked;
+ extern const struct kfd2kgd_calls gfx_v7_kfd2kgd;
+ #endif
+ extern const struct kfd2kgd_calls gfx_v8_kfd2kgd;
++extern const struct kfd2kgd_calls gfx_v8_topaz_kfd2kgd;
+ extern const struct kfd2kgd_calls gfx_v9_kfd2kgd;
+ extern const struct kfd2kgd_calls arcturus_kfd2kgd;
+ extern const struct kfd2kgd_calls aldebaran_kfd2kgd;
+@@ -289,7 +290,8 @@ struct kfd_dev *kgd2kfd_probe(struct amdgpu_device *adev, bool vf)
+ 	case CHIP_TOPAZ:
+ 		/*
+ 		 * Experimental, opt-in bring-up (amdgpu.kfd_topaz=1). Topaz is
+-		 * gfx802 like Tonga, so reuse the gfx8 hooks. With the
++		 * gfx802 like Tonga; it uses the gfx8 hooks with the SDMA 2.4
++		 * dump layout (gfx_v8_topaz_kfd2kgd). With the
+ 		 * parameter off, fall through to the stock "not supported"
+ 		 * message.
+ 		 */
+@@ -297,7 +299,7 @@ struct kfd_dev *kgd2kfd_probe(struct amdgpu_device *adev, bool vf)
+ 			break;
+ 		gfx_target_version = 80002;
+ 		if (!vf)
+-			f2g = &gfx_v8_kfd2kgd;
++			f2g = &gfx_v8_topaz_kfd2kgd;
+ 		dev_info(kfd_device,
+ 			 "Topaz experiment enabled: gfx802 KFD, CWSR off, NO_HWS, PCIe atomics policy override\n");
+ 		break;
+-- 
+2.56.1.windows.1

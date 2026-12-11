@@ -1,0 +1,122 @@
+From 1df2ca70ad499dc3e7b747bff47d7fd0f0c5d820 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:56:29 -0600
+Subject: [PATCH] opencl: normalize every ne[3] batch in GROUP_NORM
+
+The CPU reference normalizes each ne[3] batch on its own. The OpenCL
+host computed the element count from dims 0-2 and launched only
+n_groups work-groups, and the kernels had no batch coordinate, so only
+the first batch was normalized (test-backend-ops GROUP_NORM
+ne=[3,1,1,65537]: ERR 4.0). Use global dim 1 as the batch index with a
+per-batch offset in both kernels, and launch src0->ne[3] batches.
+
+The fused GROUP_NORM+MUL+ADD path had two more problems:
+- it launched work-groups of up to min(max, group_size) items but
+  reduced only within one subgroup (sub_group_reduce_add), so groups
+  wider than a subgroup summed wrong; launch one subgroup per group,
+  like the unfused path;
+- the kernel indexes the scale and bias with the input index, so it is
+  only valid when they have the input's shape; require that in the
+  fusion check (broadcast scale/bias take the unfused path).
+
+Upstream bugs, not specific to AMD. Drafted by a Codex worker
+(gpt-6-luna); reviewed against kernels/group_norm.cl and the CPU op.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 453ab3f4f0ab08356a44a4cc1651a62f7f27ca02)
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp       | 18 ++++++++++++------
+ ggml/src/ggml-opencl/kernels/group_norm.cl | 14 ++++++++------
+ 2 files changed, 20 insertions(+), 12 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 3e29df7..7e60f2f 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -10955,6 +10955,10 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
+             return false;
+         }
+ 
++        if (!ggml_are_same_shape(gn->src[0], w) || !ggml_are_same_shape(gn->src[0], b)) {
++            return false;
++        }
++
+         if (!ggml_is_contiguous(gn->src[0]) || !ggml_is_contiguous(w) || !ggml_is_contiguous(b)) {
+             return false;
+         }
+@@ -20297,11 +20301,13 @@ static void ggml_opencl_op_group_norm_fused(ggml_backend_t backend, ggml_tensor
+ 
+     cl_kernel kernel = backend_ctx->kernel_group_norm_mul_add;
+     int max_workgroup_size = backend_ctx->get_kernel_workgroup_size(kernel);
+-    int ne = ggml_nelements(src0);
+-    int group_size = ne / groups;
++    const int ne = src0->ne[0] * src0->ne[1] * src0->ne[2];
++    const int group_size = src0->ne[0] * src0->ne[1] * ((src0->ne[2] + groups - 1) / groups);
++    const size_t sgs = ggml_cl_is_wave64(backend_ctx) ? 64 : 32;
++    GGML_ASSERT((size_t)max_workgroup_size >= sgs);
+ 
+-    size_t lws[] = { (size_t)MIN(max_workgroup_size, group_size) };
+-    size_t gws[] = { (size_t)groups * lws[0] };
++    size_t lws[] = { sgs, 1 };
++    size_t gws[] = { (size_t)groups * sgs, (size_t)src0->ne[3] };
+ 
+     CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &extra0->data_device));
+     CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong), &offset0));
+@@ -20315,7 +20321,7 @@ static void ggml_opencl_op_group_norm_fused(ggml_backend_t backend, ggml_tensor
+     CL_CHECK(clSetKernelArg(kernel, 9, sizeof(int), &group_size));
+     CL_CHECK(clSetKernelArg(kernel, 10, sizeof(float), &eps));
+ 
+-    backend_ctx->enqueue_ndrange_kernel(kernel, 1, gws, lws, dst);
++    backend_ctx->enqueue_ndrange_kernel(kernel, 2, gws, lws, dst);
+ }
+ 
+ static void ggml_cl_group_norm(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+@@ -20362,7 +20368,7 @@ static void ggml_cl_group_norm(ggml_backend_t backend, const ggml_tensor * src0,
+     CL_CHECK(clSetKernelArg(kernel, 5, sizeof(int),      &group_size));
+     CL_CHECK(clSetKernelArg(kernel, 6, sizeof(float),    &eps));
+ 
+-    size_t global_work_size[] = {(size_t)n_groups*sgs, 1, 1};
++    size_t global_work_size[] = {(size_t)n_groups*sgs, (size_t)src0->ne[3], 1};
+     size_t local_work_size[] = {(size_t)sgs, 1, 1};
+ 
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+diff --git a/ggml/src/ggml-opencl/kernels/group_norm.cl b/ggml/src/ggml-opencl/kernels/group_norm.cl
+index 8e4fa0e..0f5f175 100644
+--- a/ggml/src/ggml-opencl/kernels/group_norm.cl
++++ b/ggml/src/ggml-opencl/kernels/group_norm.cl
+@@ -36,13 +36,14 @@ kernel void kernel_group_norm(
+     src0 = (global float  *)((global char *)src0 + offset0);
+     dst  = (global float *)((global char *)dst  + offsetd);
+ 
+-    int start = get_group_id(0) * group_size;
++    const int batch_start = get_group_id(1) * ne;
++    int start = batch_start + get_group_id(0) * group_size;
+     int end   = start + group_size;
+ 
+     start += get_local_id(0);
+ 
+-    if (end >= ne) {
+-        end = ne;
++    if (end > batch_start + ne) {
++        end = batch_start + ne;
+     }
+ 
+     float tmp = 0.0f;
+@@ -93,10 +94,11 @@ kernel void kernel_group_norm_mul_add(
+     src2 = (global float *)((global char *)src2 + offset2);
+     dst  = (global float *)((global char *)dst  + offsetd);
+ 
+-    int start = get_group_id(0) * group_size;
++    const int batch_start = get_group_id(1) * ne;
++    int start = batch_start + get_group_id(0) * group_size;
+     int end = start + group_size;
+-    if (end > ne) {
+-        end = ne;
++    if (end > batch_start + ne) {
++        end = batch_start + ne;
+     }
+ 
+     float sum = 0.0f;
+-- 
+2.56.1.windows.1
+

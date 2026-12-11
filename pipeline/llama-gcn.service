@@ -1,0 +1,29 @@
+[Unit]
+Description=llama.cpp API server on Vulkan (AMD GCN)
+After=network.target
+# A failing start is retried at most 5 times in 5 minutes, not forever.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Put PROFILE=chat-4b (plus optional PORT, LLAMA_API_KEY_FILE, GGML_VK_* knobs)
+# in this file. Keep it mode 600 if it names a key file.
+EnvironmentFile=%h/.config/llama-gcn.env
+# @PIPELINE_DIR@ is replaced by install.sh with this checkout's absolute
+# pipeline directory; bash runs serve.sh, which git tracks as 100644.
+ExecStart=/usr/bin/bash "@PIPELINE_DIR@/serve.sh" "${PROFILE}"
+Restart=on-failure
+RestartSec=5
+# A normal stop sends SIGTERM and the server exits 143: count that as a clean stop, not a failure
+# (a crash or the 0007 abort still exits otherwise and is restarted).
+SuccessExitStatus=143
+# A profile with TURBO=off turns CPU turbo off through the pipeline/turbo helper; serve.sh restores it on
+# exit; this releases holders whose serve.sh is gone (e.g. killed), so only this unit's dead instance is released,
+# never a live server's hold (no-op when nothing is held or the helper is absent).
+ExecStopPost=-/usr/bin/sudo -n /usr/local/libexec/llama-gcn-turbo release-dead
+# No TimeoutStartSec: Type=simple declares the service started at exec, so it is
+# ignored. serve.sh owns its own readiness budget (READY_TIMEOUT) and fails loudly.
+
+[Install]
+WantedBy=default.target

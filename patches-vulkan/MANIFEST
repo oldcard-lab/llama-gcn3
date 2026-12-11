@@ -1,0 +1,20 @@
+# patch manifest
+base b1b770d9
+tree 12c244e676cdfb8a1ea70147ffa45c8718de75e3
+sha256 a2097ab3508e742282f4f9d6e6563663ed8f45478b67f0af2ae6568be96ff91b 0001-vulkan-spin-wait-on-fences-during-single-token-decod.patch
+sha256 546b83ff33c608eef51ce7354d95b222d06668011421e5ca0d60237a2a6779b1 0002-vulkan-cap-flash-attention-block-rows-on-AMD-GCN-for.patch
+sha256 86f6e09539fa0b8cc68e16915ab19531f0812dda3a5b335ba28d62ba97a7fb11 0003-vulkan-sleep-poll-the-fence-after-the-spin-streak-in.patch
+sha256 57a730f67363364fb38931763eaaaf3c94592d22d1e772f529d6d765cba3763a 0004-vulkan-admit-batched-decode-to-the-spin-wait-and-cap.patch
+sha256 7f9aa940906f09dc035eb26138a0ddecfe1986daeb816d288948b54a51bdc4cf 0005-llama-split-large-weights-across-the-Vulkan-GPU-and-.patch
+sha256 75cef9de59378556028a20a5b9514496882745aa2779a884042653f166728bf5 0006-llama-refuse-a-context-whose-GPU-buffers-would-overc.patch
+sha256 571f30e6fe5188f14f1bcb2ebf80e80f15a06d1575fca08b5e4c92702acbe7f2 0007-vulkan-bound-GPU-waits-and-abort-on-timeout-or-devic.patch
+sha256 f79eb212fb00bdf3a5d7a2bbb1b68c09f5a7c686617e393efe4339dceb2674e6 0008-vulkan-three-mul_mm-tiles-for-quantized-types-on-AMD.patch
+sha256 f089ef622471eb8316d7cb32452c648fdd77fee3c6fa35ea0f4dcc92df5b995e 0009-vulkan-fuse-LayerNorm-NORM-MUL-ADD-into-one-dispatch.patch
+sha256 f9e8b8f5137287cdfce502cc487c56a2e37d476a4052cc60d54865c64d13de6f 0010-vulkan-add-the-bias-in-the-mul_mm-store-when-MUL_MAT.patch
+sha256 f5aae02bda5dadec0eacbde6cc0419c5be5702d2463db0126a49e2f6493a8330 0011-server-add-max-queued-N-503-with-Retry-After-instead.patch
+sha256 6c784185d8713ee44590a60830341c61404ed22a9a079a085e1f5ef774b3af74 0012-llama-exact-no-cache-attention-mask-and-F32-K-V-for-.patch
+sha256 51cebf323965b195824a52b66b0cfc9b3f5c3d44c6a93e0a00b456a35331a74e 0013-vulkan-a-64x48-mul_mm-tile-for-quantized-types-on-AM.patch
+sha256 1bdd31c9d77ac075e66c60a247d89997c1cfff8b76fa2262ed01eb661afb918c 0014-server-add-max-long-prefill-N-so-short-requests-are-.patch
+sha256 746788e9f697c7f493ee7528c219a73fbdac4afc43e021dd0c9fe3a36f83e7cc 0015-server-add-prefill-fair-and-prefill-chunk-N-so-a-lon.patch
+sha256 bb7258f2c45f2ba68082ad0c21d5f9796f913c9f6cb4b7df3811afa8e8fb1487 0016-server-visit-parent-slots-before-children-in-the-fai.patch
+sha256 bb9b5db274b784325ad107420e0bc94e7178d3a19a16c2f5f1fedc229545ff9d 0017-llama-encoder-optimization-check-accurate-log-no-unu.patch

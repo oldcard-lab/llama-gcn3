@@ -1,0 +1,863 @@
+From bb480d854ef137ed1cc6a64ffbbef37e8eb5fd96 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 10:21:45 -0600
+Subject: [PATCH 07/17] vulkan: bound GPU waits and abort on timeout or device
+ lost
+
+A wedged GPU or a lost device used to hang the process forever (fence and timeline-semaphore waits with
+UINT64_MAX, an unbounded fence poll), or leave it running but broken. Under a supervisor such as a systemd unit
+with Restart=on-failure, failing fast is the useful behaviour.
+
+GGML_VK_WAIT_TIMEOUT_MS (read once per device; default 120000; 0 = wait forever as before) bounds every blocking
+fence and timeline-semaphore wait, the event synchronize fallback, the serialized-submission wait, the fence
+polls (including spin-waiting with no budget), the sync-FD readiness spin in submit, and each all-reduce bridge
+round. A synchronization call gets one deadline: the spin and sleep-poll phases stop at the earlier of their own
+budget and that deadline, and the blocking wait gets the time left. On expiry the process logs which wait
+exceeded the limit and aborts. On VK_ERROR_DEVICE_LOST (returned or thrown) it prints the device-lost info and
+aborts, including at memory allocation on an established device, where it used to turn into out-of-memory or a
+fallback. The spin and sleep-poll fast paths are unchanged when the work finishes in time. Host-side waits (the
+idle all-reduce worker, the pipeline compiler) stay unbounded.
+
+Verified on a Radeon 530 (Mesa 26.0.3 RADV): GGML_VK_WAIT_TIMEOUT_MS=1 aborts at once with the message; a
+512-token prompt batch with a 300 ms limit aborts in the fence wait; with the default, Qwen3-4B Q4_K_M tg128 is
+unchanged (10.12 / 10.13 vs 10.12 t/s ABBA; split decode A/B 11.89 vs 11.66 t/s), perplexity unchanged (6.1088).
+Under a systemd user service, a server aborted under load was replaced and answering in 8 s. The all-reduce
+changes need two devices and were reviewed only.
+
+Assisted-by: SubQ Savant 1.4 (code)
+Assisted-by: Codex gpt-6.2-astra (review)
+Assisted-by: AGY gemini-4-neon-high (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp |  28 +-
+ ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp    |  53 ++-
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h    |   3 +
+ ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp   |   6 +-
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h     |  11 +-
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp         | 335 +++++++++++++++----
+ 6 files changed, 362 insertions(+), 74 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index 9c6edb56..56ee15db 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -104,6 +104,9 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
+         vk::MemoryHostPointerPropertiesEXT host_pointer_props;
+         try {
+             host_pointer_props = device->device.getMemoryHostPointerPropertiesEXT(vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT, import_ptr);
++        } catch (vk::DeviceLostError &) {
++            ggml_vk_abort_device_lost(device, "getMemoryHostPointerPropertiesEXT");
++            throw;
+         } catch (vk::SystemError& e) {
+             GGML_LOG_WARN("ggml_vulkan: Failed getMemoryHostPointerPropertiesEXT (%s)\n", e.what());
+             device->device.destroyBuffer(buf->buffer);
+@@ -141,6 +144,9 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
+             import_info.pHostPointer = import_ptr;
+             import_info.setPNext(&mem_flags_info);
+             buf->device_memory = device->device.allocateMemory({ size, memory_type_idx, &import_info });
++        } catch (vk::DeviceLostError &) {
++            ggml_vk_abort_device_lost(device, "allocateMemory(import host pointer)");
++            throw;
+         } catch (const vk::SystemError& e) {
+         }
+     } else {
+@@ -161,12 +167,16 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
+                     buf->memory_property_flags = mem_props.memoryTypes[*mtype_it].propertyFlags;
+                     done = true;
+                     break;
+-                } catch (const vk::SystemError& e) {
++                } catch (vk::DeviceLostError &) {
++                    // a lost device is not a memory type to retry
++                    ggml_vk_abort_device_lost(device, "allocateMemory");
++                    throw;
++                } catch (const vk::SystemError&) {
+                     // loop and retry
+-                    // during last attempt throw the exception
++                    // during last attempt rethrow the exception (bare throw keeps its dynamic type)
+                     if (it + 1 == req_flags_list.end() && mtype_it + 1 == memory_type_indices.end()) {
+                         device->device.destroyBuffer(buf->buffer);
+-                        throw e;
++                        throw;
+                     }
+                 }
+             }
+@@ -213,7 +223,7 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
+     } catch (const vk::SystemError& e) {
+         std::cerr << "ggml_vulkan: Memory allocation of size " << size << " failed." << std::endl;
+         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
+-        throw e;
++        throw;
+     }
+ }
+ 
+@@ -250,7 +260,7 @@ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
+     } catch (const vk::SystemError& e) {
+         std::cerr << "ggml_vulkan: Device memory allocation of size " << size << " failed." << std::endl;
+         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
+-        throw e;
++        throw;
+     }
+ 
+     return buf;
+@@ -307,6 +317,9 @@ void * ggml_vk_host_malloc(size_t size) {
+         buf = ggml_vk_create_buffer(dev0, size,
+             {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+              vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
++    } catch (vk::DeviceLostError &) {
++        ggml_vk_abort_device_lost(dev0, "host_malloc create_buffer");
++        throw;
+     } catch (vk::SystemError&) {
+         return nullptr;
+     }
+@@ -422,7 +435,7 @@ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
+     }
+ 
+     ggml_vk_submit(subctx, device->fence);
+-    VK_CHECK(device->device.waitForFences({ device->fence }, true, UINT64_MAX), "vk_submit_sync waitForFences", device);
++    ggml_vk_wait_fence(device, device->fence, "vk_submit_sync waitForFences");
+     device->device.resetFences({ device->fence });
+     ggml_vk_queue_command_pools_cleanup(device);
+ 
+@@ -1063,6 +1076,9 @@ vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t si
+     vk_buffer buf {};
+     try {
+         buf = ggml_vk_create_buffer(device, size, { property_flags }, ptr);
++    } catch (vk::DeviceLostError &) {
++        ggml_vk_abort_device_lost(device, "buffer_from_host_ptr create_buffer");
++        throw;
+     } catch (vk::SystemError& e) {
+         GGML_LOG_WARN("ggml_vulkan: Failed ggml_vk_create_buffer (%s)\n", e.what());
+     }
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+index 84af0661..4e878ada 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+@@ -192,7 +192,26 @@ static bool ggml_vk_comm_bridge_release(ggml_backend_vk_comm_context * comm, uin
+     const size_t n = comm->devs.size();
+     std::fill(sent.begin(), sent.end(), false);
+     size_t left = n;
+-    for (const auto t0 = clock::now();;) {
++    // The round (this call) has one deadline from GGML_VK_WAIT_TIMEOUT_MS (0 = none), checked with
++    // stop on every pass, during the initial spin too; each semaphore wait is capped at
++    // min(100 ms, remaining) so stop is still noticed.
++    const uint32_t timeout_ms = comm->devs[0].ctx->device->wait_timeout_ms;
++    const auto t0 = clock::now();
++    const auto deadline = t0 + std::chrono::milliseconds(timeout_ms);
++    const auto check_round = [&](clock::time_point now) -> int64_t {  // ns left (INT64_MAX when unbounded); aborts past the deadline
++        if (timeout_ms == 0) {
++            return INT64_MAX;
++        }
++        const int64_t left_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
++        if (left_ns <= 0) {
++            GGML_LOG_ERROR("ggml_vulkan: all-reduce bridge round %llu wait exceeded GGML_VK_WAIT_TIMEOUT_MS=%u ms "
++                           "(the GPU or driver may be wedged); set GGML_VK_WAIT_TIMEOUT_MS=0 to wait forever\n",
++                           (unsigned long long) r, timeout_ms);
++            GGML_ABORT("Vulkan wait timeout in all-reduce bridge after %u ms", timeout_ms);
++        }
++        return left_ns;
++    };
++    for (;;) {
+         size_t pending = n;
+         for (size_t i = 0; i < n; i++) {
+             if (sent[i]) {
+@@ -217,13 +236,30 @@ static bool ggml_vk_comm_bridge_release(ggml_backend_vk_comm_context * comm, uin
+         if (left == 0) {
+             return true;
+         }
+-        if (clock::now() - t0 < comm->spin) {
++        if (comm->stop.load()) {
++            return false;
++        }
++        // One clock read per spin pass, shared by the deadline check and the spin cutoff.
++        const auto now = clock::now();
++        check_round(now);
++        if (now - t0 < comm->spin) {
+             YIELD();
+             continue;
+         }
+         const vk_comm_device &      p = comm->devs[pending];
+         const vk::SemaphoreWaitInfo wi{ {}, 1, &p.bridge.done, &r };
+-        while (p.ctx->device->device.waitSemaphores(wi, 100'000'000) != vk::Result::eSuccess) {
++        for (;;) {
++            const uint64_t slice_ns = std::min<uint64_t>(100'000'000, (uint64_t) check_round(clock::now()));
++            const vk::Result res = p.ctx->device->device.waitSemaphores(wi, slice_ns);
++            if (res == vk::Result::eSuccess) {
++                break;
++            }
++            if (res != vk::Result::eTimeout) {
++                if (res == vk::Result::eErrorDeviceLost) {
++                    ggml_vk_print_device_lost_info(p.ctx->device);
++                }
++                GGML_ABORT("ggml_vulkan: all-reduce bridge waitSemaphores failed: %s", vk::to_string(res).c_str());
++            }
+             if (comm->stop.load()) {
+                 return false;
+             }
+@@ -243,6 +279,10 @@ static void ggml_vk_comm_bridge_thread(ggml_backend_vk_comm_context * comm) {
+                 return;
+             }
+         }
++    } catch (const vk::DeviceLostError & e) {
++        // the exception does not say which peer's call failed, and the fault query is only valid on
++        // the lost device, so no per-device query here
++        GGML_ABORT("ggml_vulkan: all-reduce bridge device lost (one of %zu devices): %s", comm->devs.size(), e.what());
+     } catch (const vk::SystemError & e) {
+         GGML_ABORT("ggml_vulkan: all-reduce bridge failed: %s", e.what());
+     }
+@@ -325,7 +365,7 @@ static void ggml_vk_comm_sfd_enable_submit_thread(const vk_device & dev) {
+     si.setPNext(&tsi);
+     dev->compute_queue->handle->submit(si, fence);
+     dev->device.signalSemaphore({ sem, 1 });
+-    VK_CHECK(dev->device.waitForFences({ fence }, true, UINT64_MAX), "ggml_vk_comm_sfd_enable_submit_thread", dev);
++    ggml_vk_wait_fence(dev, fence, "ggml_vk_comm_sfd_enable_submit_thread");
+     dev->device.destroyFence(fence);
+     dev->device.destroySemaphore(sem);
+ }
+@@ -497,6 +537,11 @@ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends) {
+         } else {
+             ggml_vk_comm_bridge_init(comm);
+         }
++    } catch (const vk::DeviceLostError & e) {
++        // the exception does not say which device failed, and the fault query is only valid on the
++        // lost device, so no per-device query here
++        GGML_ABORT("ggml_vulkan: device lost during all-reduce semaphore initialization (one of %zu devices): %s",
++                   comm->devs.size(), e.what());
+     } catch (const vk::SystemError & e) {
+         GGML_LOG_WARN("ggml_vulkan: semaphore initialization failed: %s, using generic all-reduce\n", e.what());
+         ggml_backend_vk_comm_free(comm);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 4e05fb81..1ec9a9c4 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -24,6 +24,8 @@ void ggml_vk_instance_init();
+ void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx);
+ int ggml_vk_get_device_count();
+ void ggml_vk_get_device_description(int device, char * description, size_t description_size);
++uint64_t ggml_vk_wait_timeout_ns(const vk_device & device);
++void ggml_vk_wait_fence(const vk_device & device, vk::Fence fence, const char * what);
+ bool ggml_vk_instance_layer_settings_available();
+ bool ggml_vk_instance_portability_enumeration_ext_available(const std::vector<vk::ExtensionProperties>& instance_extensions);
+ bool ggml_vk_instance_debug_utils_ext_available(const std::vector<vk::ExtensionProperties> & instance_extensions);
+@@ -279,6 +281,7 @@ void ggml_vk_print_device_fault_info(const vk_device& device);
+ uint64_t ggml_vk_get_node_flops(const ggml_tensor * node);
+ void ggml_vk_print_node_list(const ggml_cgraph * cgraph, int start, int end);
+ void ggml_vk_print_device_lost_info(const vk_device& device);
++void ggml_vk_abort_device_lost(const vk_device & device, const char * what);
+ size_t ggml_vk_tensor_buffer_offset(const ggml_backend_vk_context * ctx, const ggml_tensor * t);
+ size_t ggml_vk_descriptor_offset(size_t tensor_offset, size_t alignment, size_t type_size);
+ uint32_t ggml_vk_concat_unit_size(ggml_type type);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
+index 2c9c09c0..43dd232a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
+@@ -233,7 +233,7 @@ void ggml_vk_test_matmul(ggml_backend_vk_context * ctx, size_t m, size_t n, size
+ 
+     auto begin = std::chrono::high_resolution_clock::now();
+     ggml_vk_submit(subctx, ctx->fence);
+-    VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "ggml_vk_test_matmul waitForFences", ctx->device);
++    ggml_vk_wait_fence(ctx->device, ctx->fence, "ggml_vk_test_matmul waitForFences");
+     ctx->device->device.resetFences({ ctx->fence });
+     ggml_vk_queue_command_pools_cleanup(ctx->device);
+ 
+@@ -437,7 +437,7 @@ void ggml_vk_test_dequant(ggml_backend_vk_context * ctx, size_t ne, ggml_type qu
+     auto begin = std::chrono::high_resolution_clock::now();
+ 
+     ggml_vk_submit(subctx, ctx->fence);
+-    VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "ggml_vk_test_dequant waitForFences", ctx->device);
++    ggml_vk_wait_fence(ctx->device, ctx->fence, "ggml_vk_test_dequant waitForFences");
+     ctx->device->device.resetFences({ ctx->fence });
+     ggml_vk_queue_command_pools_cleanup(ctx->device);
+ 
+@@ -713,7 +713,7 @@ void ggml_vk_test_dequant_matmul(ggml_backend_vk_context * ctx, size_t m, size_t
+     auto begin = std::chrono::high_resolution_clock::now();
+ 
+     ggml_vk_submit(subctx, ctx->fence);
+-    VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "ggml_vk_test_dequant waitForFences", ctx->device);
++    ggml_vk_wait_fence(ctx->device, ctx->fence, "ggml_vk_test_dequant waitForFences");
+     ctx->device->device.resetFences({ ctx->fence });
+     ggml_vk_queue_command_pools_cleanup(ctx->device);
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 9efa9215..5479fd8a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -201,7 +201,13 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
+             ggml_vk_print_device_lost_info(dev);                    \
+             GGML_LOG_ERROR("ggml_vulkan: %s at %s:%d\n",            \
+                 #err, __FILE__, __LINE__);                          \
+-            throw;                                                  \
++            GGML_ABORT("Vulkan device lost");                       \
++        }                                                           \
++        if (err_ == vk::Result::eErrorDeviceLost) {                  \
++            ggml_vk_print_device_lost_info(dev);                    \
++            GGML_LOG_ERROR("ggml_vulkan: %s at %s:%d\n",            \
++                #err, __FILE__, __LINE__);                          \
++            GGML_ABORT("Vulkan device lost");                       \
+         }                                                           \
+         if (err_ != vk::Result::eSuccess) {                         \
+             GGML_LOG_ERROR("ggml_vulkan: %s error %s at %s:%d\n",   \
+@@ -754,6 +760,9 @@ struct vk_device_struct {
+     uint32_t spin_max_tokens {16};
+     uint32_t spin_sleep_us {50};
+     uint32_t sleep_poll_max_ms {60000};
++    // Timeout for blocking fence and timeline-semaphore waits, from
++    // GGML_VK_WAIT_TIMEOUT_MS. 0 disables the timeout (wait forever).
++    uint32_t wait_timeout_ms {120000};
+ 
+     bool shader_64b_indexing;
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 0c203db2..e0c55142 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -360,6 +360,8 @@ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context *
+ // GGML_VK_SPIN_SLEEP_US  after the streak (or the per-wait cap), poll with this sleep
+ //                        between checks instead of blocking (default 50 on Linux; 0 = blocking
+ //                        wait, the Windows default: MSVC rounds sub-millisecond sleeps up to 1 ms)
++// GGML_VK_WAIT_TIMEOUT_MS cap on a blocking fence or timeline-semaphore wait; on expiry the
++//                        process aborts so a supervisor restarts it (default 120000; 0 = wait forever)
+ static int ggml_vk_env_int(const char * name, int def, int lo, int hi) {
+     const char * s = getenv(name);
+     if (s == nullptr || *s == '\0') {
+@@ -377,6 +379,74 @@ static int ggml_vk_env_int(const char * name, int def, int lo, int hi) {
+     return (int) v;
+ }
+ 
++// Timeout for blocking fence and timeline-semaphore waits, in nanoseconds.
++// GGML_VK_WAIT_TIMEOUT_MS == 0 means wait forever (UINT64_MAX).
++uint64_t ggml_vk_wait_timeout_ns(const vk_device & device) {
++    return device->wait_timeout_ms == 0 ? UINT64_MAX : (uint64_t) device->wait_timeout_ms * 1000000ULL;
++}
++
++// A wait that never completes means the GPU or driver is wedged. End the process so
++// a supervisor (systemd Restart=on-failure) can start a fresh server.
++static void ggml_vk_abort_wait_timeout(const vk_device & device, const char * what) {
++    GGML_LOG_ERROR("ggml_vulkan: %s wait exceeded GGML_VK_WAIT_TIMEOUT_MS=%u ms (the GPU or driver may be wedged); "
++                   "set GGML_VK_WAIT_TIMEOUT_MS=0 to wait forever or a larger value to wait longer\n",
++                   what, device->wait_timeout_ms);
++    GGML_ABORT("Vulkan wait timeout in %s after %u ms", what, device->wait_timeout_ms);
++}
++
++void ggml_vk_abort_device_lost(const vk_device & device, const char * what) {
++    ggml_vk_print_device_lost_info(device);
++    GGML_LOG_ERROR("ggml_vulkan: device lost during %s at %s:%d\n", what, __FILE__, __LINE__);
++    GGML_ABORT("Vulkan device lost during %s", what);
++}
++
++// Blocking fence wait with an explicit timeout in nanoseconds (UINT64_MAX waits forever).
++// On timeout or device lost the process aborts; other errors still throw.
++void ggml_vk_wait_fence_ns(const vk_device & device, vk::Fence fence, uint64_t timeout_ns, const char * what) {
++    vk::Result result = vk::Result::eSuccess;
++    try {
++        result = device->device.waitForFences({ fence }, true, timeout_ns);
++    } catch (vk::DeviceLostError &) {
++        ggml_vk_abort_device_lost(device, what);
++        throw;
++    }
++    if (result == vk::Result::eTimeout) {
++        ggml_vk_abort_wait_timeout(device, what);
++    }
++    if (result == vk::Result::eErrorDeviceLost) {
++        ggml_vk_abort_device_lost(device, what);
++    }
++    if (result != vk::Result::eSuccess) {
++        GGML_LOG_ERROR("ggml_vulkan: error %s from waitForFences(%s) at %s:%d\n", to_string(result).c_str(), what, __FILE__, __LINE__);
++        throw vk::SystemError(vk::make_error_code(result), "ggml_vulkan: waitForFences");
++    }
++}
++
++void ggml_vk_wait_fence(const vk_device & device, vk::Fence fence, const char * what) {
++    ggml_vk_wait_fence_ns(device, fence, ggml_vk_wait_timeout_ns(device), what);
++}
++
++static void ggml_vk_wait_semaphore_ns(vk_device & device, vk::Semaphore sem, uint64_t value, uint64_t timeout_ns, const char * what) {
++    vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, sem, value};
++    vk::Result result = vk::Result::eSuccess;
++    try {
++        result = device->device.waitSemaphores(swi, timeout_ns);
++    } catch (vk::DeviceLostError &) {
++        ggml_vk_abort_device_lost(device, what);
++        throw;
++    }
++    if (result == vk::Result::eTimeout) {
++        ggml_vk_abort_wait_timeout(device, what);
++    }
++    if (result == vk::Result::eErrorDeviceLost) {
++        ggml_vk_abort_device_lost(device, what);
++    }
++    if (result != vk::Result::eSuccess) {
++        GGML_LOG_ERROR("ggml_vulkan: error %s from waitSemaphores(%s) at %s:%d\n", to_string(result).c_str(), what, __FILE__, __LINE__);
++        throw vk::SystemError(vk::make_error_code(result), "ggml_vulkan: waitSemaphores");
++    }
++}
++
+ // Poll a fence with getFenceStatus until it is ready or the deadline elapses.
+ // Returns true if the fence is ready. bounded == false means no time limit.
+ static bool ggml_vk_poll_fence(vk_device& device, vk::Fence fence, std::chrono::steady_clock::time_point deadline, bool bounded, const char * what) {
+@@ -385,13 +455,15 @@ static bool ggml_vk_poll_fence(vk_device& device, vk::Fence fence, std::chrono::
+         try {
+             result = device->device.getFenceStatus(fence);
+         } catch (vk::DeviceLostError &) {
+-            ggml_vk_print_device_lost_info(device);
+-            GGML_LOG_ERROR("ggml_vulkan: getFenceStatus(%s) at %s:%d\n", what, __FILE__, __LINE__);
++            ggml_vk_abort_device_lost(device, what);
+             throw;
+         }
+         if (result == vk::Result::eSuccess) {
+             return true;
+         }
++        if (result == vk::Result::eErrorDeviceLost) {
++            ggml_vk_abort_device_lost(device, what);
++        }
+         if (result != vk::Result::eNotReady) {
+             GGML_LOG_ERROR("ggml_vulkan: error %s from getFenceStatus(%s) at %s:%d\n", to_string(result).c_str(), what, __FILE__, __LINE__);
+             throw vk::SystemError(vk::make_error_code(result), "ggml_vulkan: getFenceStatus");
+@@ -428,9 +500,10 @@ static void ggml_vk_log_sleep_poll_timeout(const char * what, uint32_t max_ms) {
+ // blocking wait's wake-up latency halves decode on this GPU, while a sleep between polls lets
+ // the core idle (measured on a Radeon 530 laptop, tg1024 Qwen3-4B: busy spin 8.8 t/s at a
+ // 90 C CPU package, blocking wait 4.9 t/s at 80 C).
+-// Bounded by the caller's deadline (GGML_VK_SLEEP_POLL_MAX_MS, shared by one wait's fences): a
+-// stuck fence must not wake the CPU forever. Returns true when the fence is ready, false when the
+-// bound expired (the caller then falls back to the blocking wait). The expiry is logged once.
++// Bounded by the caller's deadline (GGML_VK_SLEEP_POLL_MAX_MS, shared by one wait's fences, and
++// never past the GPU deadline): a stuck fence must not wake the CPU forever. Returns true when
++// the fence is ready, false when the bound expired (the caller decides between the blocking
++// wait and the GPU-deadline abort, and logs the fallback once).
+ static bool ggml_vk_sleep_poll_fence(vk_device& device, vk::Fence fence, uint32_t sleep_us,
+         std::chrono::steady_clock::time_point deadline, const char * what) {
+     for (;;) {
+@@ -438,19 +511,20 @@ static bool ggml_vk_sleep_poll_fence(vk_device& device, vk::Fence fence, uint32_
+         try {
+             result = device->device.getFenceStatus(fence);
+         } catch (vk::DeviceLostError &) {
+-            ggml_vk_print_device_lost_info(device);
+-            GGML_LOG_ERROR("ggml_vulkan: getFenceStatus(%s) at %s:%d\n", what, __FILE__, __LINE__);
++            ggml_vk_abort_device_lost(device, what);
+             throw;
+         }
+         if (result == vk::Result::eSuccess) {
+             return true;
+         }
++        if (result == vk::Result::eErrorDeviceLost) {
++            ggml_vk_abort_device_lost(device, what);
++        }
+         if (result != vk::Result::eNotReady) {
+             GGML_LOG_ERROR("ggml_vulkan: error %s from getFenceStatus(%s) at %s:%d\n", to_string(result).c_str(), what, __FILE__, __LINE__);
+             throw vk::SystemError(vk::make_error_code(result), "ggml_vulkan: getFenceStatus");
+         }
+         if (std::chrono::steady_clock::now() >= deadline) {
+-            ggml_vk_log_sleep_poll_timeout(what, device->sleep_poll_max_ms);
+             return false;
+         }
+         std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+@@ -528,12 +602,39 @@ static void ggml_vk_spin_note_submit(ggml_backend_vk_context * ctx) {
+ }
+ 
+ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
++    using clock = std::chrono::steady_clock;
++    // One GPU deadline per synchronization call, shared by both fences. It is anchored from
++    // the first clock read this wait already takes (the spin decision) so an already-ready
++    // fence costs no extra read; paths without one anchor on first use.
++    const bool gpu_bounded = ctx->device->wait_timeout_ms != 0;
++    clock::time_point gpu_deadline{};
++    bool gpu_deadline_set = false;
++    const auto anchor_gpu_deadline = [&](clock::time_point now) {
++        if (gpu_bounded && !gpu_deadline_set) {
++            gpu_deadline = now + std::chrono::milliseconds(ctx->device->wait_timeout_ms);
++            gpu_deadline_set = true;
++        }
++    };
++    // Nanoseconds left to the GPU deadline (UINT64_MAX when unbounded); 0 means it has passed.
++    const auto gpu_remaining_ns = [&]() -> uint64_t {
++        if (!gpu_bounded) {
++            return UINT64_MAX;
++        }
++        const auto now = clock::now();
++        if (!gpu_deadline_set) {
++            anchor_gpu_deadline(now);
++            return ggml_vk_wait_timeout_ns(ctx->device);
++        }
++        const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(gpu_deadline - now).count();
++        return left <= 0 ? 0 : (uint64_t) left;
++    };
+     // Extra polling for this whole call, shared by both fences so one wait cannot poll
+     // for 2 * spin_max_us. The streak also bounds it, so a wait admitted just before the
+     // streak expires cannot keep polling past the cutoff. A zero spin_max_us means no cap.
+     // A single clock read makes this decision; none is taken when the spin-wait is off.
+     bool poll_allowed = false;
+     bool poll_bounded = false;
++    bool poll_at_gpu_deadline = false;
+     std::chrono::steady_clock::time_point poll_deadline{};
+     if (ctx->device->spin_wait && ctx->spin_wait_eligible) {
+         const auto now = std::chrono::steady_clock::now();
+@@ -549,10 +650,21 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+         }
+         if (streak_ok) {
+             poll_allowed = true;
++            anchor_gpu_deadline(now);
+             if (budget_us != 0) {
+                 // Bounded by spin_max_us (<= 60 s) or the streak remainder, so it fits int64 us.
++                // Never past the GPU deadline: a small GGML_VK_WAIT_TIMEOUT_MS also caps the spin.
+                 poll_bounded = true;
+                 poll_deadline = now + std::chrono::microseconds((int64_t) budget_us);
++                if (gpu_bounded) {
++                    poll_deadline = std::min(poll_deadline, gpu_deadline);
++                }
++            } else if (ctx->device->wait_timeout_ms != 0) {
++                // No spin budget (SPIN_MAX_US=0 and SPIN_STREAK_MS=0): the poll may run until the
++                // GPU wait timeout, and reaching it is a wedged GPU, not a spent budget.
++                poll_bounded = true;
++                poll_at_gpu_deadline = true;
++                poll_deadline = gpu_deadline;
+             }
+         }
+     }
+@@ -568,7 +680,14 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+     bool sleep_deadline_set = false;
+     const auto sleep_poll_fence = [&](vk::Fence fence, const char * what) {
+         if (!sleep_deadline_set) {
+-            sleep_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ctx->device->sleep_poll_max_ms);
++            const auto now = std::chrono::steady_clock::now();
++            anchor_gpu_deadline(now);
++            auto deadline = now + std::chrono::milliseconds(ctx->device->sleep_poll_max_ms);
++            if (gpu_bounded) {
++                // The sleep-poll phase never outlives the GPU deadline either.
++                deadline = std::min(deadline, gpu_deadline);
++            }
++            sleep_deadline = deadline;
+             sleep_deadline_set = true;
+         }
+         return ggml_vk_sleep_poll_fence(ctx->device, fence, ctx->device->spin_sleep_us, sleep_deadline, what);
+@@ -577,13 +696,26 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+     // Poll one fence against the shared absolute deadline, then fall back to the
+     // sleep-poll or the blocking wait.
+     const auto wait_fence = [&](vk::Fence fence, const char * what) {
+-        if (poll_allowed && ggml_vk_poll_fence(ctx->device, fence, poll_deadline, poll_bounded, what)) {
+-            return;
++        if (poll_allowed) {
++            if (ggml_vk_poll_fence(ctx->device, fence, poll_deadline, poll_bounded, what)) {
++                return;
++            }
++            // Reaching the GPU deadline is a wedged GPU; a spent spin budget falls through.
++            if (poll_at_gpu_deadline ||
++                (gpu_bounded && gpu_deadline_set && std::chrono::steady_clock::now() >= gpu_deadline)) {
++                ggml_vk_abort_wait_timeout(ctx->device, what);
++            }
+         }
+-        if (sleep_poll && sleep_poll_fence(fence, what)) {
+-            return;
++        if (sleep_poll) {
++            if (sleep_poll_fence(fence, what)) {
++                return;
++            }
++            if (gpu_bounded && gpu_deadline_set && std::chrono::steady_clock::now() >= gpu_deadline) {
++                ggml_vk_abort_wait_timeout(ctx->device, what);
++            }
++            ggml_vk_log_sleep_poll_timeout(what, ctx->device->sleep_poll_max_ms);
+         }
+-        VK_CHECK(ctx->device->device.waitForFences({ fence }, true, UINT64_MAX), "waitForFences", ctx->device);
++        ggml_vk_wait_fence_ns(ctx->device, fence, gpu_remaining_ns(), what);
+     };
+ 
+     // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
+@@ -592,23 +724,32 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+         if (poll_allowed || sleep_poll) {
+             wait_fence(ctx->almost_ready_fence, "almost_ready_fence");
+         } else {
+-            VK_CHECK(ctx->device->device.waitForFences({ ctx->almost_ready_fence }, true, UINT64_MAX), "almost_ready_fence", ctx->device);
++            ggml_vk_wait_fence_ns(ctx->device, ctx->almost_ready_fence, gpu_remaining_ns(), "almost_ready_fence");
+         }
+         ctx->device->device.resetFences({ ctx->almost_ready_fence });
+         ctx->almost_ready_fence_pending = false;
+     }
+ 
+     // Spin (w/pause) waiting for the graph to finish executing. Without an allowed poll
+-    // this keeps upstream's unconditional poll (no time limit); an allowed bounded poll
+-    // blocks at its deadline instead of polling on.
++    // this keeps upstream's unconditional poll, now bounded by GGML_VK_WAIT_TIMEOUT_MS
++    // (0 keeps it unbounded); an allowed bounded poll blocks at its deadline instead of
++    // polling on.
+     if (poll_allowed || sleep_poll) {
+         wait_fence(ctx->fence, "fence");
+     } else if (ctx->device->spin_wait && ggml_vk_split_waits()) {
+         // With the split, prompt/ineligible work blocks. Without it, keep patch 0003's
+-        // unconditional poll below.
+-        VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "fence", ctx->device);
++        // unconditional poll below. With no earlier wait there is no deadline to share yet, so
++        // this single wait takes the full timeout without an extra clock read.
++        const uint64_t remaining = gpu_deadline_set ? gpu_remaining_ns() : ggml_vk_wait_timeout_ns(ctx->device);
++        ggml_vk_wait_fence_ns(ctx->device, ctx->fence, remaining, "fence");
+     } else {
+-        ggml_vk_poll_fence(ctx->device, ctx->fence, {}, false, "fence");
++        if (gpu_bounded && !gpu_deadline_set) {
++            anchor_gpu_deadline(std::chrono::steady_clock::now());
++        }
++        const auto deadline = gpu_bounded ? gpu_deadline : std::chrono::steady_clock::time_point{};
++        if (!ggml_vk_poll_fence(ctx->device, ctx->fence, deadline, gpu_bounded, "fence")) {
++            ggml_vk_abort_wait_timeout(ctx->device, "fence");
++        }
+     }
+     ctx->device->device.resetFences({ ctx->fence });
+ 
+@@ -1182,9 +1323,16 @@ void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
+ 
+     for (const auto& sequence : ctx->seqs) {
+         for (const auto& submission : sequence) {
+-            if (submission.ready) {
++            if (submission.ready && submission.ready->load(std::memory_order_acquire) < submission.ready_value) {
++                // Sync-FD import not published yet: spin, but not past GGML_VK_WAIT_TIMEOUT_MS.
++                const vk_device dev = ctx->p->q->handle->device.lock();
++                const uint32_t timeout_ms = dev ? dev->wait_timeout_ms : 0;
++                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+                 while (submission.ready->load(std::memory_order_acquire) < submission.ready_value) {
+                     YIELD();
++                    if (timeout_ms != 0 && std::chrono::steady_clock::now() >= deadline) {
++                        ggml_vk_abort_wait_timeout(dev, "sync-fd ready");
++                    }
+                 }
+             }
+             stage_flags.push_back({});
+@@ -4827,9 +4975,14 @@ vk_device ggml_vk_get_device(size_t idx) {
+                                                                  0, 100000);
+         // Cap on total sleep-polling in one call before falling back to a blocking wait.
+         device->sleep_poll_max_ms = (uint32_t) ggml_vk_env_int("GGML_VK_SLEEP_POLL_MAX_MS", 60000, 1, 3600000);
++        // Bound the blocking fence and timeline-semaphore waits. 0 keeps the old
++        // behaviour: wait forever.
++        device->wait_timeout_ms = (uint32_t) ggml_vk_env_int("GGML_VK_WAIT_TIMEOUT_MS", 120000, 0, 2147483647);
+         GGML_LOG_INFO("ggml_vulkan: decode spin-wait %s (max %u us per wait, max %u tokens, streak %u ms, re-arm %u ms, then sleep-poll %u us)\n",
+                       device->spin_wait ? "on" : "off", device->spin_max_us, device->spin_max_tokens,
+                       device->spin_streak_ms, device->spin_rearm_ms, device->spin_sleep_us);
++        GGML_LOG_INFO("ggml_vulkan: GPU wait timeout %u ms%s\n", device->wait_timeout_ms,
++                      device->wait_timeout_ms == 0 ? " (disabled)" : "");
+ 
+         const bool force_disable_f16 = getenv("GGML_VK_DISABLE_F16") != nullptr;
+ 
+@@ -13914,6 +14067,9 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
+     vk_buffer dev_buffer = nullptr;
+     try {
+         dev_buffer = ggml_vk_create_buffer_device(ctx->device, size);
++    } catch (vk::DeviceLostError &) {
++        ggml_vk_abort_device_lost(ctx->device, "buffer_type_alloc_buffer");
++        throw;
+     } catch (const vk::SystemError& e) {
+         return nullptr;
+     }
+@@ -14261,7 +14417,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+             ggml_vk_submit(compute_ctx, ctx->fence);
+             // Keep upstream's blocking wait here, matching submit_after()'s serialized
+             // path; the spin-wait applies to the normal wait_for_fence path below.
+-            VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "synchronize waitForFences", ctx->device);
++            ggml_vk_wait_fence(ctx->device, ctx->fence, "synchronize waitForFences");
+             ctx->device->device.resetFences({ ctx->fence });
+         } else {
+             ggml_vk_submit(compute_ctx, {});
+@@ -15185,18 +15341,29 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+ 
+     auto const submit_after = [&](int start, int end) {
+         if (ctx->device->serialize_submissions) {
++            vk::Result res = vk::Result::eSuccess;
+             try {
+-                auto res = ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX);
+-                if (res != vk::Result::eSuccess) {
+-                    GGML_LOG_ERROR("ggml_vulkan: waitForFences error during serialized submission\n");
+-                    throw vk::SystemError(vk::make_error_code(res), "ggml_vulkan: waitForFences during serialized submission");
+-                }
++                res = ctx->device->device.waitForFences({ ctx->fence }, true, ggml_vk_wait_timeout_ns(ctx->device));
+             } catch (vk::DeviceLostError &) {
+                 ggml_vk_print_device_fault_info(ctx->device);
+                 GGML_LOG_ERROR("ggml_vulkan: device lost on %s waiting for submission (nodes %d to %d):\n",
+                         ctx->device->name.c_str(), start, end);
+                 ggml_vk_print_node_list(cgraph, start, end);
+-                throw;
++                GGML_ABORT("Vulkan device lost during serialized submission");
++            }
++            if (res == vk::Result::eTimeout) {
++                ggml_vk_abort_wait_timeout(ctx->device, "serialized submission waitForFences");
++            }
++            if (res == vk::Result::eErrorDeviceLost) {
++                ggml_vk_print_device_fault_info(ctx->device);
++                GGML_LOG_ERROR("ggml_vulkan: device lost on %s waiting for submission (nodes %d to %d):\n",
++                        ctx->device->name.c_str(), start, end);
++                ggml_vk_print_node_list(cgraph, start, end);
++                GGML_ABORT("Vulkan device lost during serialized submission");
++            }
++            if (res != vk::Result::eSuccess) {
++                GGML_LOG_ERROR("ggml_vulkan: waitForFences error during serialized submission\n");
++                throw vk::SystemError(vk::make_error_code(res), "ggml_vulkan: waitForFences during serialized submission");
+             }
+             ctx->device->device.resetFences({ ctx->fence });
+             ctx->submit_pending = false;
+@@ -15554,37 +15721,50 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ggml_vk_ctx_end(compute_ctx);
+ 
+         ggml_vk_submit(compute_ctx, ctx->device->fence);
+-        VK_CHECK(ctx->device->device.waitForFences({ ctx->device->fence }, true, UINT64_MAX), "GGML_VULKAN_PERF waitForFences", ctx->device);
++        ggml_vk_wait_fence(ctx->device, ctx->device->fence, "GGML_VULKAN_PERF waitForFences");
+         ctx->device->device.resetFences({ ctx->device->fence });
+         ctx->compute_ctx.reset();
+ 
+         // Get the results and pass them to the logger
+         std::vector<uint64_t> timestamps(cgraph->n_nodes + 1);
+-        VK_CHECK(ctx->device->device.getQueryPoolResults(ctx->query_pool, 0, ctx->query_idx, (cgraph->n_nodes + 1)*sizeof(uint64_t), timestamps.data(), sizeof(uint64_t), vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait), "get timestamp results", ctx->device);
+-        if (!vk_perf_logger_concurrent) {
+-            // Log each op separately
+-            for (int i = 1; i < ctx->query_idx; i++) {
+-                auto node = ctx->query_nodes[i];
+-                auto name = ctx->query_fusion_names[i];
+-                ctx->perf_logger->log_timing(node, name, uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod));
+-            }
++        // The bounded fence wait just above covers these timestamps, so do not add eWait
++        // here; if the results are not ready yet, skip this sample instead of blocking.
++        vk::Result query_result = vk::Result::eSuccess;
++        try {
++            query_result = ctx->device->device.getQueryPoolResults(ctx->query_pool, 0, ctx->query_idx, (cgraph->n_nodes + 1)*sizeof(uint64_t), timestamps.data(), sizeof(uint64_t), vk::QueryResultFlagBits::e64);
++        } catch (vk::DeviceLostError &) {
++            ggml_vk_print_device_lost_info(ctx->device);
++            GGML_ABORT("Vulkan device lost");
++        }
++        if (query_result == vk::Result::eNotReady) {
++            // Results not ready: skip this sample.
+         } else {
+-            // Log each group of nodes
+-            int prev_node_idx = 0;
+-            for (int i = 1; i < ctx->query_idx; i++) {
+-                auto cur_node_idx = ctx->query_node_idx[i];
+-                std::vector<ggml_tensor *> nodes;
+-                std::vector<const char *> names;
+-                for (int node_idx = prev_node_idx; node_idx < cur_node_idx; ++node_idx) {
+-                    if (ggml_op_is_empty(cgraph->nodes[node_idx]->op)) {
+-                        continue;
++            VK_CHECK(query_result, "get timestamp results", ctx->device);
++            if (!vk_perf_logger_concurrent) {
++                // Log each op separately
++                for (int i = 1; i < ctx->query_idx; i++) {
++                    auto node = ctx->query_nodes[i];
++                    auto name = ctx->query_fusion_names[i];
++                    ctx->perf_logger->log_timing(node, name, uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod));
++                }
++            } else {
++                // Log each group of nodes
++                int prev_node_idx = 0;
++                for (int i = 1; i < ctx->query_idx; i++) {
++                    auto cur_node_idx = ctx->query_node_idx[i];
++                    std::vector<ggml_tensor *> nodes;
++                    std::vector<const char *> names;
++                    for (int node_idx = prev_node_idx; node_idx < cur_node_idx; ++node_idx) {
++                        if (ggml_op_is_empty(cgraph->nodes[node_idx]->op)) {
++                            continue;
++                        }
++                        nodes.push_back(cgraph->nodes[node_idx]);
++                        names.push_back(ctx->query_fusion_names[node_idx]);
++                        node_idx += ctx->query_fusion_node_count[node_idx];
+                     }
+-                    nodes.push_back(cgraph->nodes[node_idx]);
+-                    names.push_back(ctx->query_fusion_names[node_idx]);
+-                    node_idx += ctx->query_fusion_node_count[node_idx];
++                    prev_node_idx = cur_node_idx;
++                    ctx->perf_logger->log_timing(nodes, names, uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod));
+                 }
+-                prev_node_idx = cur_node_idx;
+-                ctx->perf_logger->log_timing(nodes, names, uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod));
+             }
+         }
+         ctx->perf_logger->print_timings();
+@@ -16981,27 +17161,60 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
+         vk::Semaphore sem = vkev->tl_semaphore.s;
+         uint64_t val = vkev->tl_semaphore.value;
+ 
++        // One GPU deadline for this synchronization call, anchored lazily so an already
++        // signaled event costs no extra clock read.
++        const bool gpu_bounded = device->wait_timeout_ms != 0;
++        std::chrono::steady_clock::time_point gpu_deadline{};
++        bool gpu_deadline_set = false;
++        const auto anchor_gpu_deadline = [&](std::chrono::steady_clock::time_point now) {
++            if (gpu_bounded && !gpu_deadline_set) {
++                gpu_deadline = now + std::chrono::milliseconds(device->wait_timeout_ms);
++                gpu_deadline_set = true;
++            }
++        };
++        const auto gpu_remaining_ns = [&]() -> uint64_t {
++            if (!gpu_bounded) {
++                return UINT64_MAX;
++            }
++            const auto now = std::chrono::steady_clock::now();
++            if (!gpu_deadline_set) {
++                anchor_gpu_deadline(now);
++                return ggml_vk_wait_timeout_ns(device);
++            }
++            const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(gpu_deadline - now).count();
++            return left <= 0 ? 0 : (uint64_t) left;
++        };
++
+         // A blocking wait costs a deep-idle wake-up (milliseconds) on this laptop. When
+         // sleep-polling is configured, poll the timeline counter with a sleep between
+-        // checks, bounded, and fall back to the blocking wait.
++        // checks, bounded by both the sleep cap and the GPU deadline, and fall back to the
++        // blocking wait while the GPU deadline has not been reached.
+         bool signaled = false;
+         if (ggml_vk_split_waits() && device->spin_wait && device->spin_sleep_us > 0) {
+             const uint32_t sleep_poll_max_ms = device->sleep_poll_max_ms;   // patch 0004's cap
+-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(sleep_poll_max_ms);
++            const auto now = std::chrono::steady_clock::now();
++            anchor_gpu_deadline(now);
++            auto deadline = now + std::chrono::milliseconds(sleep_poll_max_ms);
++            if (gpu_bounded) {
++                deadline = std::min(deadline, gpu_deadline);
++            }
+             for (;;) {
+                 uint64_t current = 0;
+                 try {
+                     current = device->device.getSemaphoreCounterValue(sem);
+                 } catch (vk::DeviceLostError &) {
+-                    ggml_vk_print_device_lost_info(device);
+-                    GGML_LOG_ERROR("ggml_vulkan: getSemaphoreCounterValue(event_synchronize) at %s:%d\n", __FILE__, __LINE__);
++                    ggml_vk_abort_device_lost(device, "event_synchronize");
+                     throw;
+                 }
+                 if (current >= val) {
+                     signaled = true;
+                     break;
+                 }
+-                if (std::chrono::steady_clock::now() >= deadline) {
++                const auto check = std::chrono::steady_clock::now();
++                if (check >= deadline) {
++                    if (gpu_bounded && check >= gpu_deadline) {
++                        ggml_vk_abort_wait_timeout(device, "event_synchronize");
++                    }
+                     ggml_vk_log_sleep_poll_timeout("event_synchronize", sleep_poll_max_ms);
+                     break;
+                 }
+@@ -17009,8 +17222,10 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
+             }
+         }
+         if (!signaled) {
+-            vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, sem, val};
+-            VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
++            // With no sleep-poll phase there is no deadline to share yet: a single wait takes
++            // the full timeout without an extra clock read.
++            const uint64_t remaining = gpu_deadline_set ? gpu_remaining_ns() : ggml_vk_wait_timeout_ns(device);
++            ggml_vk_wait_semaphore_ns(device, sem, val, remaining, "event_synchronize");
+         }
+ 
+         // Reset and move submitted events
+@@ -17346,7 +17561,7 @@ void vk_queue_handle_synchronized::submit(vk::ArrayProxy<const vk::SubmitInfo> s
+         if (auto dev = device.lock()) {
+             ggml_vk_print_device_lost_info(dev);
+         }
+-        throw;
++        GGML_ABORT("Vulkan device lost during queue submit");
+     }
+ }
+ 
+@@ -17362,7 +17577,7 @@ void vk_queue_handle_unsynchronized::submit(vk::ArrayProxy<const vk::SubmitInfo>
+         if (auto dev = device.lock()) {
+             ggml_vk_print_device_lost_info(dev);
+         }
+-        throw;
++        GGML_ABORT("Vulkan device lost during queue submit");
+     }
+ }
+ 
+-- 
+2.56.1.windows.1
+

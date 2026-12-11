@@ -1,0 +1,20 @@
+# patch manifest
+base b1b770d9
+tree 0be5383bee233d4193c0c8b9948cb39ff7005cb5
+sha256 9e542d1c53e7f8064a75cef12876763ad5517a849016a16fe4a6b0285eaaabff 0001-opencl-accept-AMD-GCN-devices-wavefront-64.patch
+sha256 6b34d298bd2f02eb002e32c20c5c726b7f49ec567e3a2a3d5b1009564339ad9f 0002-opencl-kernel-fixes-for-AMD-GCN-OpenCL-2.0.patch
+sha256 59e4fe657ad90fdd05a77146c56656a389f4b4f0f3a1ba8719c9179ec517a5b5 0003-opencl-use-the-row-broadcast-ADD-MUL-kernels-only-fo.patch
+sha256 0dd12d5ed6e6373709c1c947cebf28212c99bfa97eab67ff4e3fb45c65c3518e 0004-opencl-honor-the-destination-dim-0-stride-in-kernel_.patch
+sha256 887b8fed841941e15c1e6bfe59f13bbc61c9564f6a03e78b7b4d6ed8283adc9b 0005-opencl-add-an-f16-SWIGLU_OAI-kernel.patch
+sha256 f6f644a3128b1f5b70c186fc598eb123886cf0aad3e53e1f22e86386f449e4be 0006-opencl-report-CUMSUM-rows-longer-than-two-scan-level.patch
+sha256 d1942ed2e8bbb9b5e22bb6682969aadd74f3aeb247355a3e34d986ee6004a956 0007-opencl-normalize-every-ne-3-batch-in-GROUP_NORM.patch
+sha256 a63235da3b0a030719e84a28776461835036529ec6fffded1bc5fa9ec842bb1e 0008-opencl-keep-flash-attention-within-AMD-GCN-s-limits.patch
+sha256 fc6dbd6ada07d7c41777e36dbbc8c74997455e401b11a6823bb4be7ab4aeb236 0009-opencl-don-t-treat-AMD-s-driver-as-an-old-Adreno-com.patch
+sha256 bb7aeff54e247246cb69a4ccfe6880c2ee252610a20bb7b77be94b53f41b448d 0010-opencl-GCN-decode-kernel-for-q6_K-mat-vec.patch
+sha256 f5400479372bbe649323de91a20e94eabea249b163eb35c14ccfdea63b76a041 0011-opencl-GCN-decode-kernel-for-q5_0-mat-vec.patch
+sha256 51b35c7f1a8e4c5c382671838a7dc54be873495e9b7d27a0b72be09b2e04b8b9 0012-opencl-GCN-decode-kernel-for-q4_K-mat-vec.patch
+sha256 6a95e9f7694c88bfce399b2cd64fce55213894669022f16a3a0500894df65c55 0013-opencl-GCN-prompt-GEMM-for-q4_K-bank-swizzled-float4.patch
+sha256 954fbbf492cc4493ab89653ca7de2ca1c628fbcb88d586ed987617e794867682 0014-opencl-GCN-prompt-GEMM-for-q6_K.patch
+sha256 5f871b5d9ee2b73479e5c4bf5e46882bbf5fcee4c7539e76d9f36c76d94cfb67 0015-opencl-q4_K-GCN-mat-vec-reads-scales-and-quants-as-d.patch
+sha256 6ad221793a5c77647ec3e656518fe628a4dcdd4b49fa35369942534f3c862ec8 0016-opencl-flush-the-queue-every-4-launches-on-AMD.patch
+sha256 c9e12065667080d9daa849932a00c9a020ee390991730289bb955114be5a9ab8 0017-opencl-spin-wait-during-single-token-decode-on-AMD-f.patch

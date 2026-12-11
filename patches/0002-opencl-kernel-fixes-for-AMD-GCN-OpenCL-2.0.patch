@@ -1,0 +1,212 @@
+From 80e7ab00432ce55b355ca6d1c89b759a009eb27c Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:24:54 -0600
+Subject: [PATCH] opencl: kernel fixes for AMD GCN OpenCL 2.0
+
+- rope: compare src2 and src0 as global void *. AMD's compiler rejects
+  comparing pointers to different element types ("Operands are in
+  disjoint address spaces").
+- mul_mv_f16_f32_l4: AMD's OpenCL 2.0 has no subgroup shuffle.
+  * x8_pair: without HAS_SUBGROUP_SHUFFLE, reduce each 32-lane half with
+    two masked sub_group_reduce_add calls (same per-half sums).
+  * x8_gqa4, x8_gqa4_img, x8_gqa_r4_img, x8_gqa_r2_dk256_img: build only
+    with HAS_SUBGROUP_SHUFFLE; the host already treats them as optional
+    and falls back when kernel creation fails.
+  * dr_ls / dr_lq call the qcom shuffle and are created only for Adreno;
+    keep them out of AMD GCN builds, which define ADRENO_GPU for layout.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ggml-opencl/kernels/mul_mv_f16_f32_l4.cl  | 28 +++++++++++++++++--
+ ggml/src/ggml-opencl/kernels/rope.cl          | 16 +++++------
+ 2 files changed, 34 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_l4.cl b/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_l4.cl
+index 97148d3..cf9e709 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_l4.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_l4.cl
+@@ -184,7 +184,7 @@ kernel void kernel_mul_mat_f16_f32_l4_dr(
+ // Kernels for decoding, Adreno only for now
+ #define MUL_MAT_F16_F32_L4_DR_LS_R2_MAX 8
+ 
+-#ifdef ADRENO_GPU
++#if defined(ADRENO_GPU) && !defined(GGML_OPENCL_AMD_GCN)
+ #pragma OPENCL EXTENSION cl_qcom_subgroup_shuffle : enable
+ #define sub_group_shuffle_xor(val, mask) qcom_sub_group_shuffle_xor((val), (mask), CLK_SUB_GROUP_SHUFFLE_WIDTH_WAVE_SIZE_QCOM, 0.0f)
+ 
+@@ -389,7 +389,7 @@ kernel void kernel_mul_mat_f16_f32_l4_dr_lq(
+         }
+     }
+ }
+-#endif // ADRENO_GPU
++#endif // ADRENO_GPU && !GGML_OPENCL_AMD_GCN
+ 
+ #define N_ROWS_PER_WG 8
+ #define N_OUTS_PER_WG 8
+@@ -622,11 +622,19 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_pair(
+                   + convert_float(k4.s3) * q.s3;
+         }
+ 
++#ifdef HAS_SUBGROUP_SHUFFLE
+         sumf += sub_group_shuffle_xor(sumf, 16);
+         sumf += sub_group_shuffle_xor(sumf, 8);
+         sumf += sub_group_shuffle_xor(sumf, 4);
+         sumf += sub_group_shuffle_xor(sumf, 2);
+         sumf += sub_group_shuffle_xor(sumf, 1);
++#else
++        {
++            const float sum_lo = sub_group_reduce_add(half_id == 0 ? sumf : 0.0f);
++            const float sum_hi = sub_group_reduce_add(half_id == 1 ? sumf : 0.0f);
++            sumf = half_id == 0 ? sum_lo : sum_hi;
++        }
++#endif
+ 
+         if (lane_h == 0) {
+             dst[im * ne1 * ne0 + r0] = sumf;
+@@ -639,6 +647,9 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_pair(
+ #define LANES_PER_QH   8    // 64 / GQA_RATIO_GQA
+ #define DK_VEC_GQA     32   // DK / 4 for DK=128
+ 
++// Needs sub_group_shuffle_xor (KHR or qcom). Absent on AMD GCN: the host then leaves
++// this kernel null and dispatch falls back to the other f16 matvec kernels.
++#ifdef HAS_SUBGROUP_SHUFFLE
+ #ifdef ADRENO_GPU
+ REQD_SUBGROUP_SIZE_64
+ #endif
+@@ -728,6 +739,7 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_gqa4(
+         }
+     }
+ }
++#endif // HAS_SUBGROUP_SHUFFLE
+ 
+ #define N_DV_ROWS_Y8GQA  8
+ #define GQA_RATIO_Y8GQA  8
+@@ -840,6 +852,9 @@ kernel void kernel_mul_mat_f16_f32_l4_y8_gqa(
+     }
+ }
+ 
++// Needs sub_group_shuffle_xor (KHR or qcom). Absent on AMD GCN: the host then leaves
++// this kernel null and dispatch falls back to the other f16 matvec kernels.
++#ifdef HAS_SUBGROUP_SHUFFLE
+ #ifdef ADRENO_GPU
+ REQD_SUBGROUP_SIZE_64
+ #endif
+@@ -932,6 +947,7 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_gqa4_img(
+         }
+     }
+ }
++#endif // HAS_SUBGROUP_SHUFFLE
+ 
+ #ifdef ADRENO_GPU
+ REQD_SUBGROUP_SIZE_64
+@@ -1048,6 +1064,9 @@ kernel void kernel_mul_mat_f16_f32_l4_y8_gqa_img(
+ #define LANES_PER_QH_R4   16    // = 64 / GQA_RATIO_R4
+ #define DK_VEC_R4         32    // DK / 4 for DK=128
+ 
++// Needs sub_group_shuffle_xor (KHR or qcom). Absent on AMD GCN: the host then leaves
++// this kernel null and dispatch falls back to the other f16 matvec kernels.
++#ifdef HAS_SUBGROUP_SHUFFLE
+ #ifdef ADRENO_GPU
+ REQD_SUBGROUP_SIZE_64
+ #endif
+@@ -1139,12 +1158,16 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_gqa_r4_img(
+         }
+     }
+ }
++#endif // HAS_SUBGROUP_SHUFFLE
+ 
+ #define N_K_ROWS_GQA_R2_DK256   16
+ #define GQA_RATIO_R2            2
+ #define LANES_PER_QH_R2         32    // = 64 / GQA_RATIO_R2
+ #define DK_VEC_DK256            64    // DK / 4 for DK=256
+ 
++// Needs sub_group_shuffle_xor (KHR or qcom). Absent on AMD GCN: the host then leaves
++// this kernel null and dispatch falls back to the other f16 matvec kernels.
++#ifdef HAS_SUBGROUP_SHUFFLE
+ #ifdef ADRENO_GPU
+ REQD_SUBGROUP_SIZE_64
+ #endif
+@@ -1235,3 +1258,4 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_gqa_r2_dk256_img(
+         }
+     }
+ }
++#endif // HAS_SUBGROUP_SHUFFLE
+diff --git a/ggml/src/ggml-opencl/kernels/rope.cl b/ggml/src/ggml-opencl/kernels/rope.cl
+index 5b99d42..77df03a 100644
+--- a/ggml/src/ggml-opencl/kernels/rope.cl
++++ b/ggml/src/ggml-opencl/kernels/rope.cl
+@@ -101,7 +101,7 @@ kernel void kernel_rope_norm_f32(
+ 
+             float theta = theta_base * pow(freq_base, inv_ndims*iw);
+ 
+-            float freq_factor = src2 != src0 ? src2[ic] : 1.0f;
++            float freq_factor = (global void *) src2 != src0 ? src2[ic] : 1.0f;
+ 
+             float2 cos_sin_theta = rope_yarn(theta/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor);
+ 
+@@ -182,7 +182,7 @@ kernel void kernel_rope_norm_f16(
+ 
+             float theta = theta_base * pow(freq_base, inv_ndims*iw);
+ 
+-            float freq_factor = src2 != src0 ? src2[ic] : 1.0f;
++            float freq_factor = (global void *) src2 != src0 ? src2[ic] : 1.0f;
+ 
+             float2 cos_sin_theta = rope_yarn(theta/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor);
+ 
+@@ -263,7 +263,7 @@ kernel void kernel_rope_neox_f32(
+ 
+             const float theta = theta_base * pow(freq_base, inv_ndims*iw);
+ 
+-            const float freq_factor = src2 != src0 ? src2[ic] : 1.0f;
++            const float freq_factor = (global void *) src2 != src0 ? src2[ic] : 1.0f;
+ 
+             float2 cos_sin_theta = rope_yarn(theta/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor);
+ 
+@@ -344,7 +344,7 @@ kernel void kernel_rope_neox_f16(
+ 
+             const float theta = theta_base * pow(freq_base, inv_ndims*iw);
+ 
+-            const float freq_factor = src2 != src0 ? src2[ic] : 1.0f;
++            const float freq_factor = (global void *) src2 != src0 ? src2[ic] : 1.0f;
+ 
+             float2 cos_sin_theta = rope_yarn(theta/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor);
+ 
+@@ -457,7 +457,7 @@ kernel void kernel_rope_multi_f32(
+ 
+             const float theta = theta_base * pow(freq_base, inv_ndims*iw);
+ 
+-            const float freq_factor = src2 != src0 ? src2[ic] : 1.0f;
++            const float freq_factor = (global void *) src2 != src0 ? src2[ic] : 1.0f;
+ 
+             float2 cos_sin_theta = rope_yarn(theta/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor);
+ 
+@@ -570,7 +570,7 @@ kernel void kernel_rope_multi_f16(
+ 
+             const float theta = theta_base * pow(freq_base, inv_ndims*iw);
+ 
+-            const float freq_factor = src2 != src0 ? src2[ic] : 1.0f;
++            const float freq_factor = (global void *) src2 != src0 ? src2[ic] : 1.0f;
+ 
+             float2 cos_sin_theta = rope_yarn(theta/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor);
+ 
+@@ -660,7 +660,7 @@ kernel void kernel_rope_vision_f32(
+             theta_base = pos[i2 + ne2] * pow(freq_base, inv_ndims*2.0f*p);
+         }
+ 
+-        const float freq_factor = src2 != src0 ? src2[ic] : 1.0f;
++        const float freq_factor = (global void *) src2 != src0 ? src2[ic] : 1.0f;
+ 
+         float2 cos_sin_theta = rope_yarn(theta_base/freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor);
+ 
+@@ -743,7 +743,7 @@ kernel void kernel_rope_vision_f16(
+             theta_base = pos[i2 + ne2] * pow(freq_base, inv_ndims*2.0f*p);
+         }
+ 
+-        const float freq_factor = src2 != src0 ? src2[ic] : 1.0f;
++        const float freq_factor = (global void *) src2 != src0 ? src2[ic] : 1.0f;
+ 
+         float2 cos_sin_theta = rope_yarn(theta_base/freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor);
+ 
+-- 
+2.56.1.windows.1
+

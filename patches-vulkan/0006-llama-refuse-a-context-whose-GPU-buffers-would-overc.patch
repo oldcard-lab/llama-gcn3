@@ -1,0 +1,474 @@
+From b53d5feca07cd121a3da8630ad67491a41496d1f Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:40:22 -0600
+Subject: [PATCH 06/17] llama: refuse a context whose GPU buffers would
+ overcommit VRAM on Mesa RADV
+
+On a Radeon 530 (4 GB, Mesa 26.0.3 RADV) a load whose GPU buffers exceed the device memory is accepted by the
+driver, runs very slowly, and produces wrong output with no error: Qwen2.5-Coder-7B Q4_K_M at -ngl 99 --fit off
+(4605 MiB on a 4096 MiB card) gives KL divergence 31.3 against the CPU backend and a perplexity of ~5e15;
+Llama-3.1-8B at -ngl 99 and Qwen3-4B at -c 16384 fail the same way. --fit avoids it, but users turn it off and
+the CPU + GPU weight split (0005) requires --fit off.
+
+After the scheduler reserve, each context estimates the bytes it and every other live context hold on each
+dedicated Vulkan device: the weights of every distinct registered model once, plus every context's KV and
+compute buffers. If that exceeds the device total minus a reserve (LLAMA_VRAM_RESERVE_MIB, default 64), context
+creation fails with a message naming the device and the MiB needed and available, on Mesa RADV; other Vulkan
+drivers get a warning with the same numbers. LLAMA_ALLOW_VRAM_OVERCOMMIT=1 (exactly "1") turns the refusal into
+a warning. The registration is released after the context's GPU resources are freed. Device memory, names and
+the driver are queried before the registry lock is taken, so the registry lock is never held across a call into
+the backend (which can take its own initialization lock and log).
+
+Scope: a process-local startup estimate over models that have live contexts. Other processes, later scratch
+growth and allocation padding are not counted; the reserve is configurable and uncalibrated. Non-Vulkan backends
+and integrated GPUs are not checked.
+
+Verified on the Radeon 530: the three overcommitting loads are refused (exit 1), the same models at -ngl 20,
+Qwen3-4B at -c 8192, both 7-8B models with the weight split, and the defaults still load; two distinct models
+that fit only separately are refused in llama-server, a pair that fits starts; llama-bench reports the refusal.
+Two contexts of one model are charged its weights once (Qwen3-4B -c 512: both start; -c 8192: the second is
+refused with 2375 MiB of weights counted once), a freed context's charge is released, and a model whose last
+context was freed is no longer counted.
+
+Assisted-by: SubQ Savant 1.4 (code)
+Assisted-by: Codex gpt-6.2-astra (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h |   1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp     |  18 +-
+ src/llama-context.cpp                    | 308 +++++++++++++++++++++++
+ src/llama-context.h                      |  18 ++
+ 4 files changed, 343 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 247d6cfd..9efa9215 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -711,6 +711,7 @@ struct vk_device_struct {
+     vk::Device device;
+     uint32_t vendor_id;
+     vk::DriverId driver_id;
++    std::string driver_name;
+     vk_device_architecture architecture;
+     std::unique_ptr<vk_queue> compute_queue;
+     std::unique_ptr<vk_queue> transfer_queue;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index c63b6319..0c203db2 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4710,8 +4710,9 @@ vk_device ggml_vk_get_device(size_t idx) {
+ 
+         device->physical_device.getProperties2(&props2);
+         device->properties = props2.properties;
+-        device->vendor_id = device->properties.vendorID;
+-        device->driver_id = driver_props.driverID;
++        device->vendor_id   = device->properties.vendorID;
++        device->driver_id   = driver_props.driverID;
++        device->driver_name = driver_props.driverName.data();
+ 
+         device->external_memory_host = device->external_memory_host && ggml_vk_external_memory_host_usable(device->driver_id);
+ 
+@@ -16194,6 +16195,16 @@ static const char * ggml_backend_vk_device_get_description(ggml_backend_dev_t de
+     return ctx->description.c_str();
+ }
+ 
++// report the Vulkan driver of a device: its name and whether it is Mesa RADV
++// exposed through get_proc_address so that llama_context can select its VRAM policy
++static void ggml_backend_vk_device_get_driver(ggml_backend_dev_t dev, const char ** driver_name, bool * is_mesa_radv) {
++    ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
++    // ctx->device is the device index; the device has already been initialized when a context checks VRAM
++    vk_device device = ggml_vk_get_device(ctx->device);
++    *driver_name = device->driver_name.c_str();
++    *is_mesa_radv = device->driver_id == vk::DriverId::eMesaRadv;
++}
++
+ static void ggml_backend_vk_device_get_memory(ggml_backend_dev_t device, size_t * free, size_t * total) {
+     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)device->context;
+     ggml_backend_vk_get_device_memory(ctx->device, free, total);
+@@ -17134,6 +17145,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+     if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
+         return (void *) ggml_backend_vk_fusion_set_enabled;
+     }
++    if (strcmp(name, "ggml_backend_vk_device_get_driver") == 0) {
++        return (void *) ggml_backend_vk_device_get_driver;
++    }
+     return nullptr;
+ }
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 0ee366a3..67055520 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -17,8 +17,10 @@
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
++#include <mutex>
+ #include <stdexcept>
+ #include <string>
+ #include <unordered_map>
+@@ -629,9 +631,18 @@ llama_context::llama_context(
+             sampling.token_ids_full_vocab[i] = i;
+         }
+     }
++
++    // last, after every allocation that can fail: the check registers this context in the
++    // process-wide registry, and a throwing constructor would not run the destructor
++    if (!hparams.vocab_only) {
++        // RADV accepts allocations past the device memory, then silently produces wrong output
++        check_vram_overcommit();
++    }
+ }
+ 
+ llama_context::~llama_context() {
++    // the VRAM registration is released by the RAII member after the GPU resources are destroyed
++
+     // wait for any pending asynchronous copies into the output buffers before they are freed
+     synchronize();
+ 
+@@ -953,6 +964,303 @@ void llama_context::sched_reserve() {
+             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+ }
+ 
++namespace {
++
++// process-wide VRAM accounting for the overcommit guard, one entry per backend device
++struct vram_registry_device {
++    // model buffers, counted once per model even when several contexts share it
++    // value: bytes, number of live contexts referencing the model
++    std::map<const llama_model *, std::pair<size_t, size_t>> models;
++    // context and compute buffers of every live context
++    llama_memory_breakdown_data ctx;
++};
++
++std::mutex vram_registry_mutex;
++std::map<ggml_backend_dev_t, vram_registry_device> vram_registry;
++
++// reserve for the driver and display, configurable with LLAMA_VRAM_RESERVE_MIB
++// this is a configured, uncalibrated limit
++size_t vram_reserve_bytes() {
++    constexpr size_t MiB = 1024 * 1024;
++    constexpr size_t reserve_default = 64 * MiB;
++
++    const char * env = getenv("LLAMA_VRAM_RESERVE_MIB");
++    if (env == nullptr || env[0] == '\0') {
++        return reserve_default;
++    }
++
++    char * end = nullptr;
++    const unsigned long long value = strtoull(env, &end, 10);
++    if (end == env || *end != '\0' || value > std::numeric_limits<size_t>::max() / MiB) {
++        LLAMA_LOG_WARN("%s: invalid LLAMA_VRAM_RESERVE_MIB='%s', using %zu MiB\n",
++                __func__, env, reserve_default / MiB);
++        return reserve_default;
++    }
++    return (size_t) value * MiB;
++}
++
++typedef void (*ggml_backend_vk_get_device_driver_t)(ggml_backend_dev_t dev, const char ** driver_name, bool * is_mesa_radv);
++
++// only the Vulkan backend is queried: other backends may abort on a memory query
++bool vram_device_is_vulkan(ggml_backend_dev_t dev) {
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++    if (reg == nullptr) {
++        return false;
++    }
++    const char * name = ggml_backend_reg_name(reg);
++    return name != nullptr && strcmp(name, "Vulkan") == 0;
++}
++
++// Mesa RADV is the only driver where overcommit was shown to produce wrong output, so only
++// it is refused. Other GPUs get an advisory warning. Backends without the query are advisory.
++bool vram_device_is_radv(ggml_backend_dev_t dev, std::string & driver_name) {
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++    if (reg == nullptr) {
++        return false;
++    }
++    auto get_driver = (ggml_backend_vk_get_device_driver_t)
++            ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_device_get_driver");
++    if (get_driver == nullptr) {
++        return false;
++    }
++    const char * name = nullptr;
++    bool is_radv = false;
++    get_driver(dev, &name, &is_radv);
++    driver_name = name != nullptr ? name : "";
++    return is_radv;
++}
++
++// remove a charge from the registry, called by the RAII member after the GPU resources are gone
++void vram_unregister(const llama_model * model, const std::map<ggml_backend_dev_t, llama_memory_breakdown_data> & mb_map) {
++    std::lock_guard<std::mutex> lock(vram_registry_mutex);
++
++    for (const auto & [dev, mb] : mb_map) {
++        const auto it = vram_registry.find(dev);
++        if (it == vram_registry.end()) {
++            continue;
++        }
++        vram_registry_device & reg_dev = it->second;
++
++        reg_dev.ctx.context = reg_dev.ctx.context > mb.context ? reg_dev.ctx.context - mb.context : 0;
++        reg_dev.ctx.compute = reg_dev.ctx.compute > mb.compute ? reg_dev.ctx.compute - mb.compute : 0;
++
++        const auto mit = reg_dev.models.find(model);
++        if (mit != reg_dev.models.end()) {
++            if (mit->second.second > 0) {
++                mit->second.second--;
++            }
++            if (mit->second.second == 0) {
++                reg_dev.models.erase(mit);
++            }
++        }
++
++        if (reg_dev.models.empty() && reg_dev.ctx.total() == 0) {
++            vram_registry.erase(it);
++        }
++    }
++}
++
++} // namespace
++
++void llama_context::check_vram_overcommit() {
++    // no device buffers are allocated in this mode, so this only measures device memory
++    if (model.no_alloc()) {
++        return;
++    }
++
++    // memory this context holds on each device, the same numbers as the memory breakdown
++    std::map<ggml_backend_dev_t, llama_memory_breakdown_data> dev_mb;
++
++    for (const auto & [buft, mb] : memory_breakdown()) {
++        if (ggml_backend_buft_is_host(buft)) {
++            continue;
++        }
++        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
++        if (dev == nullptr) {
++            continue;
++        }
++        // only GPUs with dedicated memory: integrated GPUs share system memory with the host
++        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
++            continue;
++        }
++        // only the Vulkan backend is queried, other backends may abort on a memory query
++        if (!vram_device_is_vulkan(dev)) {
++            continue;
++        }
++        dev_mb[dev].model   += mb.model;
++        dev_mb[dev].context += mb.context;
++        dev_mb[dev].compute += mb.compute;
++    }
++
++    if (dev_mb.empty()) {
++        return;
++    }
++
++    constexpr size_t MiB = 1024 * 1024;
++
++    const size_t reserve = vram_reserve_bytes();
++
++    const char * env_allow = getenv("LLAMA_ALLOW_VRAM_OVERCOMMIT");
++    // only the exact value "1" overrides the guard
++    const bool allow = env_allow != nullptr && strcmp(env_allow, "1") == 0;
++
++    struct log_msg {
++        int level; // 0 info, 1 warn, 2 error
++        std::string text;
++    };
++    std::vector<log_msg> logs;
++    std::vector<std::string> refusals;
++    std::string refusal_msg;
++
++    // every per-device fact the admission needs is gathered before taking the registry mutex:
++    // the Vulkan driver lookup takes the backend's device-initialization mutex and may log
++    // while holding it, and a log callback can re-enter this code and take the registry mutex
++    struct vram_device_facts {
++        size_t total;
++        std::string name;
++        std::string driver_name;
++        bool is_radv;
++    };
++    std::map<ggml_backend_dev_t, vram_device_facts> dev_facts;
++    for (const auto & entry : dev_mb) {
++        ggml_backend_dev_t dev = entry.first;
++
++        size_t free_mem = 0;
++        size_t total    = 0;
++        ggml_backend_dev_memory(dev, &free_mem, &total);
++        (void) free_mem;
++
++        std::string driver_name;
++        const bool is_radv = vram_device_is_radv(dev, driver_name);
++
++        dev_facts[dev] = { total, ggml_backend_dev_name(dev), driver_name, is_radv };
++    }
++
++    // this is a startup estimate: later scratch growth and allocation padding are not counted
++    {
++        std::lock_guard<std::mutex> lock(vram_registry_mutex);
++
++        for (const auto & [dev, mb] : dev_mb) {
++            const vram_device_facts & facts = dev_facts.at(dev);
++            const size_t total = facts.total;
++
++            if (total == 0) {
++                logs.push_back({0, format("note: memory of %s is unknown (reported total 0), skipping the VRAM overcommit check",
++                        facts.name.c_str())});
++                continue;
++            }
++
++            // every distinct registered model's weights once, plus every live context's buffers
++            llama_memory_breakdown_data used;
++
++            bool model_registered = false;
++            const auto it = vram_registry.find(dev);
++            if (it != vram_registry.end()) {
++                used.context = it->second.ctx.context;
++                used.compute = it->second.ctx.compute;
++                for (const auto & [registered_model, weight] : it->second.models) {
++                    used.model += weight.first;
++                    if (registered_model == &model) {
++                        model_registered = true;
++                    }
++                }
++            }
++            if (!model_registered) {
++                used.model += mb.model;
++            }
++            used.context += mb.context;
++            used.compute += mb.compute;
++
++            // total minus reserve: a small known heap gives a limit of 0, not a skip
++            const size_t limit = total > reserve ? total - reserve : 0;
++
++            if (used.total() <= limit) {
++                continue;
++            }
++
++            std::string driver_name = facts.driver_name;
++            const bool strict = facts.is_radv;
++
++            std::string dev_label = facts.name;
++            if (!driver_name.empty()) {
++                dev_label += " (" + driver_name + ")";
++            }
++
++            const std::string msg = format(
++                    "VRAM overcommit on %s: %zu MiB needed (%zu model + %zu context + %zu compute), "
++                    "configured limit %zu MiB of %zu MiB total (%zu MiB reserve): "
++                    "reduce the GPU layers or the context size, use LLAMA_WEIGHT_SPLIT, or let --fit plan the load",
++                    dev_label.c_str(),
++                    used.total() / MiB, used.model / MiB, used.context / MiB, used.compute / MiB,
++                    limit / MiB, total / MiB, reserve / MiB);
++
++            if (strict && !allow) {
++                refusals.push_back(msg + " (set LLAMA_ALLOW_VRAM_OVERCOMMIT=1 to run anyway)");
++            } else if (allow) {
++                // error level: the default llama-bench logger keeps only errors
++                logs.push_back({2, msg + " (LLAMA_ALLOW_VRAM_OVERCOMMIT=1 is set, continuing)"});
++            } else {
++                logs.push_back({1, msg + " (advisory only on this device, continuing)"});
++            }
++        }
++
++        if (!refusals.empty()) {
++            for (const auto & r : refusals) {
++                if (!refusal_msg.empty()) {
++                    refusal_msg += "\n";
++                }
++                refusal_msg += r;
++            }
++        } else {
++            // commit this context, so the next context sees the combined total: build the new
++            // entries in a local copy first, then swap (noexcept) so that nothing can throw
++            // after the registry is first modified
++            std::map<ggml_backend_dev_t, vram_registry_device> next = vram_registry;
++
++            for (const auto & [dev, mb] : dev_mb) {
++                vram_registry_device & reg_dev = next[dev];
++
++                auto & m = reg_dev.models[&model];
++                if (m.second == 0) {
++                    m.first = mb.model;
++                }
++                m.second++;
++
++                reg_dev.ctx.context += mb.context;
++                reg_dev.ctx.compute += mb.compute;
++            }
++
++            // the member is armed before the swap; the swap itself cannot throw
++            vram.model = &model;
++            vram.mb    = dev_mb;
++            vram_registry.swap(next);
++            vram.active = true;
++        }
++    }
++
++    // log after unlocking: the logger may call back into the application
++    for (const auto & l : logs) {
++        if (l.level == 2) {
++            LLAMA_LOG_ERROR("%s: %s\n", __func__, l.text.c_str());
++        } else if (l.level == 1) {
++            LLAMA_LOG_WARN("%s: %s\n", __func__, l.text.c_str());
++        } else {
++            LLAMA_LOG_INFO("%s: %s\n", __func__, l.text.c_str());
++        }
++    }
++
++    if (!refusal_msg.empty()) {
++        throw std::runtime_error(refusal_msg);
++    }
++}
++
++llama_context::vram_registration::~vram_registration() {
++    if (!active) {
++        return;
++    }
++    vram_unregister(model, mb);
++}
++
+ void llama_context::synchronize() {
+     if (!sched) {
+         return;
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 45eca456..4d03b221 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -310,6 +310,9 @@ private:
+         }
+     };
+ 
++    // refuse a context whose buffers overcommit the memory of a GPU with dedicated memory
++    void check_vram_overcommit();
++
+     // create a new backend scheduler with the given parameters, unless the current one can be reused
+     void sched_new(const sched_params & params);
+ 
+@@ -334,6 +337,21 @@ private:
+     // members
+     //
+ 
++    // charge in the process-wide VRAM registry; declared first so that it is released
++    // last, after the GPU-owning members below (members are destroyed in reverse order)
++    struct vram_registration {
++        const llama_model * model = nullptr;
++        std::map<ggml_backend_dev_t, llama_memory_breakdown_data> mb;
++        bool active = false;
++
++        vram_registration() = default;
++        ~vram_registration();
++
++        vram_registration(const vram_registration &) = delete;
++        vram_registration & operator=(const vram_registration &) = delete;
++    };
++    vram_registration vram;
++
+     const llama_model & model;
+ 
+     llama_cparams cparams;
+-- 
+2.56.1.windows.1
+

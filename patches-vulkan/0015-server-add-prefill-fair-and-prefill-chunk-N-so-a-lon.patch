@@ -1,0 +1,393 @@
+From bcdeb18bc59eb52253b6d18f19c7770a8f9ec8de Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:58:07 -0600
+Subject: [PATCH 15/17] server: add --prefill-fair and --prefill-chunk N so a
+ long prompt does not take every batch
+
+The batch builder adds prompt tokens slot by slot until n_batch, so one long prompt fills every batch while it
+prefills: a short prompt arriving meanwhile waits for the whole long prefill, and the generating slots get one token
+per long-chunk step. With --prefill-fair (default off = unchanged), prompt slots are visited in ascending order of
+prompt length (remaining length once prefilling), after the whole-batch slots (embeddings, rerank, decision tasks),
+which keep their order and are never capped; and while another slot is generating or waiting, one slot adds at most
+--prefill-chunk N prompt tokens per step (0 = no cap). A step in which any busy slot uses an activated LoRA keeps the
+usual order. Tests: a short prompt's first token comes first with the option and second without it, and the per-step
+cap is checked through streamed prompt_progress.
+
+Assisted-by: SubQ Savant 1.4 (code)
+Assisted-by: Codex gpt-6.2-astra (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ common/arg.cpp                                |  17 +++
+ common/common.h                               |   2 +
+ tools/server/README.md                        |   2 +
+ tools/server/server-context.cpp               | 116 +++++++++++++++-
+ .../tests/unit/test_max_long_prefill.py       | 128 ++++++++++++++++++
+ tools/server/tests/utils.py                   |   6 +
+ 6 files changed, 268 insertions(+), 3 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index bee275bb..df4115a9 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2543,6 +2543,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+                 params.n_long_prefill_tokens = value;
+             }
+         ).set_env("LLAMA_ARG_LONG_PREFILL_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
++        add_opt(common_arg(
++            {"--prefill-fair"},
++            string_format("fill the batch with prompt slots in ascending order of remaining prompt tokens, and cap the prompt tokens one slot adds per step while another slot is generating or waiting (default: %s)", params.prefill_fair ? "enabled" : "disabled"),
++            [](common_params & params) {
++                params.prefill_fair = true;
++            }
++        ).set_env("LLAMA_ARG_PREFILL_FAIR").set_examples({LLAMA_EXAMPLE_SERVER}));
++        add_opt(common_arg(
++            {"--prefill-chunk"}, "N",
++            string_format("max prompt tokens one slot adds per step under --prefill-fair while another slot is generating or has prompt tokens waiting, 0 = no cap (default: %d)", params.n_prefill_chunk),
++            [](common_params & params, int value) {
++                if (value < 0) {
++                    throw std::invalid_argument("error: invalid value for prefill_chunk\n");
++                }
++                params.n_prefill_chunk = value;
++            }
++        ).set_env("LLAMA_ARG_PREFILL_CHUNK").set_examples({LLAMA_EXAMPLE_SERVER}));
+     } else {
+         add_opt(common_arg(
+             {"-np", "--parallel"}, "N",
+diff --git a/common/common.h b/common/common.h
+index 3b294239..d2c1ebcd 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -477,6 +477,7 @@ struct common_params {
+     int32_t n_max_queued          =     0; // max completion requests waiting in the server queue (0 = unlimited)
+     int32_t n_max_long_prefill    =     0; // max slots prefilling a long prompt at the same time (0 = unlimited)
+     int32_t n_long_prefill_tokens =   512; // prompt length from which a task counts as long
++    int32_t n_prefill_chunk       =     0; // max prompt tokens one slot adds per step under --prefill-fair (0 = no cap)
+     int32_t n_sequences           =     1; // number of sequences to decode
+     int32_t n_outputs_max         =     0; // max outputs in a batch (0 = n_batch)
+     int32_t n_outputs_max_per_seq =     1; // max outputs per sequence
+@@ -590,6 +591,7 @@ struct common_params {
+     bool multiline_input   = false; // reverse the usage of `\`
+     bool simple_io         = false; // improves compatibility with subprocesses and limited consoles
+     bool cont_batching     = true;  // insert new sequences for decoding on-the-fly
++    bool prefill_fair      = false; // order prompt slots by remaining prompt tokens and cap one slot's prompt tokens per step
+     bool no_perf           = false; // disable performance metrics
+     bool show_timings      = true;  // show timing information on CLI
+     bool ctx_shift         = false; // context shift on infinite text generation
+diff --git a/tools/server/README.md b/tools/server/README.md
+index 1d3622da..8ab5b73d 100644
+--- a/tools/server/README.md
++++ b/tools/server/README.md
+@@ -179,6 +179,8 @@ For the full list of features, please refer to [server's changelog](https://gith
+ | `--max-queued N` | soft limit on completion tasks waiting for a slot, 0 = unlimited (default: 0). A request that fits in the free slots is always admitted; otherwise, if its waiting tasks would bring the queue above N, it is answered with HTTP 503 `server is busy, retry later` and `Retry-After: 1` instead of waiting. Concurrent requests can exceed N briefly.<br/>(env: LLAMA_ARG_MAX_QUEUED) |
+ | `--max-long-prefill N` | max slots prefilling a long prompt at the same time, 0 = unlimited (default: 0). A long task that would exceed N waits in the deferred queue. For `--max-queued`, a long request that cannot start because the cap is full counts as waiting even when a slot is physically free (short tasks can still use free slots). Short tasks are never held by this rule. A TTS request is classified by the token count of its input text (approximate: a speaker prefix or system prompt added by the model is not counted). This keeps short requests from timing out behind several long prefills.<br/>(env: LLAMA_ARG_MAX_LONG_PREFILL) |
+ | `--long-prefill-tokens T` | prompt length in tokens from which a task counts as long prefill (default: 512). Uses the tokenized prompt, including any prefix that may later be reused from cache.<br/>(env: LLAMA_ARG_LONG_PREFILL_TOKENS) |
++| `--prefill-fair` | fill each batch with the prompt slots in ascending order of remaining prompt tokens, so a short prompt is placed before a long one, and cap the prompt tokens one slot may add per step (see `--prefill-chunk`) while another slot is generating or has prompt tokens waiting. Requests that must be processed in one batch (embeddings, rerank, decision tasks) are placed first and never capped; a step in which any busy slot uses an activated LoRA keeps the usual order. As without the option, a whole-batch request can wait while smaller whole-batch requests keep arriving. Off by default: the slots are visited in their usual order. Decode tokens are always added first, as today. Slots that must take a whole batch (non-splittable embeddings/rerank tasks, decision tasks) keep today's behaviour.<br/>(env: LLAMA_ARG_PREFILL_FAIR) |
++| `--prefill-chunk N` | max prompt tokens one slot adds per step under `--prefill-fair` while another slot is generating or has prompt tokens waiting, 0 = no cap (default: 0, e.g. 64). A lone prefill still uses the full batch size.<br/>(env: LLAMA_ARG_PREFILL_CHUNK) |
+ | `-cb, --cont-batching, -nocb, --no-cont-batching` | whether to enable continuous batching (a.k.a dynamic batching) (default: enabled)<br/>(env: LLAMA_ARG_CONT_BATCHING) |
+ | `-mm, --mmproj FILE` | path to a multimodal projector file. see tools/mtmd/README.md<br/>note: if -hf is used, this argument can be omitted<br/>(env: LLAMA_ARG_MMPROJ) |
+ | `-mmu, --mmproj-url URL` | URL to a multimodal projector file. see tools/mtmd/README.md<br/>(env: LLAMA_ARG_MMPROJ_URL) |
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index e7ab1485..5d7d091f 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4138,7 +4138,7 @@ private:
+         if (params_base.cont_batching || batch.size() == 0) {
+             bool add_ok = true; // false means the batch is full, skip remaining slots
+ 
+-            iterate(slots, [&](server_slot & slot) {
++            auto process_prompt_slot = [&](server_slot & slot) {
+                 if (!add_ok || batch.size() >= n_batch) {
+                     return; // batch is full, skip remaining slots
+                 }
+@@ -4636,8 +4636,34 @@ private:
+ 
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+ 
++                    // --prefill-fair: while another slot is generating or has prompt tokens
++                    // waiting, cap the prompt tokens this slot adds in one step, so a long
++                    // prompt cannot take every batch place. A lone prefill is not capped.
++                    // Slots that must take a whole batch stay as today: non-splittable
++                    // (embeddings, rerank, mixed-batch) tasks and decision tasks, whose
++                    // outputs are read from one batch. The cap never applies to them.
++                    const bool whole_batch = !slot.can_split() || n_decision_first >= 0;
++                    int32_t n_prefill_cap = INT32_MAX;
++                    if (params_base.prefill_fair && params_base.n_prefill_chunk > 0 && !whole_batch) {
++                        for (const auto & other : slots) {
++                            if (&other == &slot || !other.is_processing()) {
++                                continue;
++                            }
++                            // decide from slot states, not from remaining-token counts,
++                            // which are not known before the common-prefix step
++                            if (other.state == SLOT_STATE_GENERATING ||
++                                    other.state == SLOT_STATE_STARTED ||
++                                    other.state == SLOT_STATE_PROCESSING_PROMPT) {
++                                n_prefill_cap = params_base.n_prefill_chunk;
++                                break;
++                            }
++                        }
++                    }
++                    const auto n_prompt_batch_start = batch.size();
++
+                     // add prompt tokens for processing in the current batch
+-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
++                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch &&
++                            (int32_t) (batch.size() - n_prompt_batch_start) < n_prefill_cap) {
+                         // get next token to process
+                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
+                         if (cur_tok == LLAMA_TOKEN_NULL) {
+@@ -4772,7 +4798,91 @@ private:
+                 if (!slot_batched) {
+                     slot_batched = &slot;
+                 }
+-            });
++            };
++
++            if (params_base.prefill_fair) {
++                // --prefill-fair: visit prompt slots in ascending order of remaining prompt
++                // tokens, so a short prompt is placed before a long one.
++
++                // whole-batch requests (non-splittable tasks and decisions) go first, in
++                // the original order: a splittable prompt can then never take their place,
++                // so one that fits in an empty batch is placed in the first such step.
++                std::vector<server_slot *> prefill_order;
++                for (auto & slot : slots) {
++                    if (!slot.is_processing() || !slot.task) {
++                        continue;
++                    }
++                    if (!slot.can_split() || slot.task->type == SERVER_TASK_TYPE_DECISION) {
++                        prefill_order.push_back(&slot);
++                    }
++                }
++
++                // aLoRA phases: the adapter is switched off before the invocation token,
++                // and the batch keeps the adapter of the first batched slot, so a reorder
++                // could decode with (and restore) the wrong adapter. Keep the original
++                // order for the whole step if any busy slot uses an activated LoRA at all:
++                // its phase can change during the step (cache truncation on a reused slot,
++                // a WAIT_OTHER child started by its parent), so it is not checked here.
++                bool has_alora_phase = false;
++                for (const auto & slot : slots) {
++                    if (!slot.is_processing() || !slot.task) {
++                        continue;
++                    }
++                    if (slot.alora_invocation_start > 0 || lora_all_alora(slot.lora)) {
++                        has_alora_phase = true;
++                        break;
++                    }
++                }
++
++                if (has_alora_phase) {
++                    iterate(slots, process_prompt_slot);
++                } else {
++                    // prompt length of a task; TTS prefills its input text, task.tokens is empty
++                    auto prompt_len = [&](const server_slot & s) -> int64_t {
++                        if (s.task->type == SERVER_TASK_TYPE_TTS) {
++                            const std::string & text = s.task->tts_inp.prompt_str;
++                            const int32_t n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), nullptr, 0, false, false);
++                            return n < 0 ? -n : n;
++                        }
++                        return (int64_t) s.task->tokens.size();
++                    };
++                    auto sort_key = [&](const server_slot * s) -> int64_t {
++                        if (!s->is_processing() || !s->task) {
++                            return INT64_MAX;
++                        }
++                        // only a slot already in PROCESSING_PROMPT has applied the common
++                        // prefix and the cache reuse; a STARTED slot still holds the previous
++                        // request's prompt tokens, so its remaining count is not known yet
++                        if (s->state == SLOT_STATE_PROCESSING_PROMPT) {
++                            return std::max<int64_t>(0, (int64_t) s->task->n_tokens() - (int64_t) s->prompt.n_tokens());
++                        }
++                        return prompt_len(*s);
++                    };
++
++                    // the two passes keep the order guarantee of iterate(): children after non-children
++                    for (int pass = 0; pass < 2; ++pass) {
++                        std::vector<server_slot *> group;
++                        for (auto & slot : slots) {
++                            if (slot.is_processing() && slot.task &&
++                                    (!slot.can_split() || slot.task->type == SERVER_TASK_TYPE_DECISION)) {
++                                continue; // whole-batch, already placed above
++                            }
++                            const bool is_child = slot.is_processing() && slot.task && slot.task->is_child();
++                            if (is_child != (pass == 1)) {
++                                continue;
++                            }
++                            group.push_back(&slot);
++                        }
++                        std::stable_sort(group.begin(), group.end(), [&](const server_slot * a, const server_slot * b) {
++                            return sort_key(a) < sort_key(b);
++                        });
++                        prefill_order.insert(prefill_order.end(), group.begin(), group.end());
++                    }
++                    iterate(prefill_order, process_prompt_slot);
++                }
++            } else {
++                iterate(slots, process_prompt_slot);
++            }
+         }
+     }
+ 
+diff --git a/tools/server/tests/unit/test_max_long_prefill.py b/tools/server/tests/unit/test_max_long_prefill.py
+index 1e5f5277..fe77a02e 100644
+--- a/tools/server/tests/unit/test_max_long_prefill.py
++++ b/tools/server/tests/unit/test_max_long_prefill.py
+@@ -147,3 +147,131 @@ def test_short_task_is_not_held_by_long_prefill():
+     finally:
+         server.stop()
+         t_long.join(timeout=10)
++
++
++def _first_token_times(prefill_fair: bool) -> tuple[float, float]:
++    """Run the long-then-short sequence and return (long, short) absolute monotonic first-token times."""
++    global server
++    server.n_slots = 2
++    server.n_ctx = 2048
++    # a tiny batch: without fair filling the long prompt takes every place
++    server.n_batch = 8
++    server.prefill_fair = prefill_fair
++    server.prefill_chunk = 4 if prefill_fair else None
++    server.start()
++
++    long_prompt = LONG_PROMPT * 4
++    long_first = {}
++    long_done = threading.Event()
++
++    def run_long():
++        try:
++            for _ in server.make_stream_request("POST", "/completion", data={
++                "prompt": long_prompt,
++                "stream": True,
++                "n_predict": 4096,
++            }):
++                long_first.setdefault("t", time.monotonic())
++        except Exception:
++            pass  # the server is stopped while this is still running
++        finally:
++            long_done.set()
++
++    t_long = threading.Thread(target=run_long)
++    try:
++        t_long.start()
++        deadline = time.monotonic() + 30
++        while get_gauge(server, "llamacpp:long_prefill_slots") < 1:
++            assert time.monotonic() < deadline, "the long request never started prefilling"
++            time.sleep(0.01)
++
++        # the short prompt arrives while the long one is prefilling
++        short_first = {}
++        for _ in server.make_stream_request("POST", "/completion", data={
++            "prompt": "Hello",
++            "stream": True,
++            "n_predict": 8,
++        }):
++            short_first.setdefault("t", time.monotonic())
++
++        assert "t" in short_first
++        deadline = time.monotonic() + 120
++        while "t" not in long_first and time.monotonic() < deadline:
++            time.sleep(0.01)
++        assert "t" in long_first, "the long request never produced a token"
++        # absolute monotonic timestamps, so the comparison cannot pass just because the
++        # short request started later
++        return long_first["t"], short_first["t"]
++    finally:
++        server.stop()
++        t_long.join(timeout=10)
++
++
++def test_prefill_fair_serves_the_short_prompt_first():
++    long_t, short_t = _first_token_times(prefill_fair=True)
++    # with fair filling the short prompt is placed before the long one and the long
++    # prefill is capped, so the short first token arrives first
++    assert short_t < long_t, (
++        f"the short prompt waited for the long prefill: short {short_t:.3f}, long {long_t:.3f}")
++
++
++def test_without_prefill_fair_the_long_prompt_is_served_first():
++    long_t, short_t = _first_token_times(prefill_fair=False)
++    # without the option the long prompt takes the whole batch and the short one waits
++    # for its prefill, so the long first token arrives first: the pair proves the option
++    # has an effect
++    assert long_t < short_t, (
++        f"the long prompt did not take the batch: long {long_t:.3f}, short {short_t:.3f}")
++
++
++def test_prefill_chunk_caps_prompt_tokens_per_step():
++    """While another slot is generating, each prompt step of a long request adds at most --prefill-chunk tokens."""
++    global server
++    server.n_slots = 2
++    server.n_ctx = 2048
++    server.n_batch = 32
++    server.prefill_fair = True
++    server.prefill_chunk = 4
++    server.start()
++
++    gen_started = threading.Event()
++
++    def run_generating():
++        try:
++            for _ in server.make_stream_request("POST", "/completion", data={
++                "prompt": "Count",
++                "stream": True,
++                "n_predict": 4096,
++                "ignore_eos": True,  # keep generating for the whole prefill of the other request
++            }):
++                gen_started.set()
++        except Exception:
++            pass  # the server is stopped while this is still running
++
++    t_gen = threading.Thread(target=run_generating)
++    try:
++        t_gen.start()
++        assert gen_started.wait(timeout=30), "the generating request never produced a token"
++
++        steps = []
++        last = None
++        for data in server.make_stream_request("POST", "/completion", data={
++            "prompt": LONG_PROMPT * 4,
++            "stream": True,
++            "n_predict": 1,
++            "return_progress": True,
++        }):
++            progress = data.get("prompt_progress", None)
++            if progress is None:
++                continue
++            processed = progress["processed"] - progress["cache"]
++            if last is not None:
++                steps.append(processed - last)
++            last = processed
++
++        assert len(steps) >= 2, "too few progress reports to observe the cap"
++        # the other slot generated during the whole prefill, so every step is capped
++        assert max(steps) <= 4, f"a prompt step added more than --prefill-chunk tokens: {steps}"
++    finally:
++        server.stop()
++        t_gen.join(timeout=10)
+diff --git a/tools/server/tests/utils.py b/tools/server/tests/utils.py
+index 099adaa5..1b0428e9 100644
+--- a/tools/server/tests/utils.py
++++ b/tools/server/tests/utils.py
+@@ -85,6 +85,8 @@ class ServerProcess:
+     max_queued: int | None = None
+     max_long_prefill: int | None = None
+     long_prefill_tokens: int | None = None
++    prefill_fair: bool | None = None
++    prefill_chunk: int | None = None
+     ctk: str | None = None
+     ctv: str | None = None
+     ctkd: str | None = None
+@@ -247,6 +249,10 @@ class ServerProcess:
+             server_args.extend(["--max-long-prefill", self.max_long_prefill])
+         if self.long_prefill_tokens is not None:
+             server_args.extend(["--long-prefill-tokens", self.long_prefill_tokens])
++        if self.prefill_fair:
++            server_args.append("--prefill-fair")
++        if self.prefill_chunk is not None:
++            server_args.extend(["--prefill-chunk", self.prefill_chunk])
+         if self.ctk:
+             server_args.extend(["-ctk", self.ctk])
+         if self.ctv:
+-- 
+2.56.1.windows.1
+

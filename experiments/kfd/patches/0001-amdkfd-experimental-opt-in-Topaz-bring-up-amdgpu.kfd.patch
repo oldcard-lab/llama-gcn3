@@ -1,0 +1,284 @@
+From b8020adc8fcd99aaa94bbb0eddc30d0a97f6a243 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 18:34:04 -0600
+Subject: [PATCH 1/4] amdkfd: experimental opt-in Topaz bring-up
+ (amdgpu.kfd_topaz=1)
+
+
+Assisted-by: GLM-5.3 via OpenCode Go (drafts)
+Assisted-by: SubQ Savant 1.4 (code)
+Assisted-by: Codex gpt-6.2-astra (review)
+Assisted-by: AGY gemini-4-neon-high (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c    | 33 +++++++++++++++++++
+ drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h    |  6 ++++
+ .../gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v8.c | 25 ++++++++++++--
+ drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c       | 10 ++++++
+ drivers/gpu/drm/amd/amdkfd/kfd_device.c       | 29 +++++++++++++++-
+ .../drm/amd/amdkfd/kfd_device_queue_manager.c | 14 ++++++--
+ drivers/gpu/drm/amd/amdkfd/kfd_flat_memory.c  |  1 +
+ drivers/gpu/drm/amd/amdkfd/kfd_topology.c     |  5 +++
+ 8 files changed, 117 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c
+index 4f27c75..99f2a13 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c
+@@ -203,6 +203,39 @@ void amdgpu_amdkfd_device_init(struct amdgpu_device *adev)
+ 		for (i = last_valid_bit; i < AMDGPU_MAX_QUEUES; ++i)
+ 			clear_bit(i, gpu_resources.cp_queue_bitmap);
+ 
++		/*
++		 * Experimental Topaz bring-up: amdgpu selects its KIQ from a
++		 * clear bit and never marks that bit in mec_bitmap, so the
++		 * complement above can hand the KIQ slot to KFD. On this
++		 * one-MEC part the KIQ is inside the first MEC and KFD's
++		 * NO_HWS allocator would eventually overwrite it (Codex
++		 * review finding 1).
++		 */
++		if (amdgpu_kfd_topaz && adev->asic_type == CHIP_TOPAZ) {
++			if (adev->gfx.mec.num_mec == 1 &&
++			    adev->gfx.kiq[0].ring.me) {
++				struct amdgpu_ring *kiq_ring =
++							&adev->gfx.kiq[0].ring;
++				int kiq_bit =
++					(kiq_ring->me - 1) *
++					 adev->gfx.mec.num_pipe_per_mec *
++					 adev->gfx.mec.num_queue_per_pipe +
++					kiq_ring->pipe *
++					 adev->gfx.mec.num_queue_per_pipe +
++					kiq_ring->queue;
++
++				clear_bit(kiq_bit, gpu_resources.cp_queue_bitmap);
++				dev_info(adev->dev,
++					 "KFD Topaz: reserved amdgpu KIQ MEC%u pipe%u queue%u (bit %d)\n",
++					 kiq_ring->me, kiq_ring->pipe,
++					 kiq_ring->queue, kiq_bit);
++			}
++			dev_info(adev->dev,
++				 "KFD Topaz: final cp queue bitmap: %*pb\n",
++				 last_valid_bit,
++				 gpu_resources.cp_queue_bitmap);
++		}
++
+ 		amdgpu_doorbell_get_kfd_info(adev,
+ 				&gpu_resources.doorbell_physical_address,
+ 				&gpu_resources.doorbell_aperture_size,
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h
+index cdbab7f..024885f 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h
+@@ -40,6 +40,12 @@
+ #include "kfd_topology.h"
+ extern uint64_t amdgpu_amdkfd_total_mem_size;
+ 
++/*
++ * Experimental Topaz/Iceland KFD bring-up. Backed by the amdgpu.kfd_topaz
++ * module parameter (read-only after load); zero keeps stock behaviour.
++ */
++extern int amdgpu_kfd_topaz;
++
+ enum TLB_FLUSH_TYPE {
+ 	TLB_FLUSH_LEGACY = 0,
+ 	TLB_FLUSH_LIGHTWEIGHT,
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v8.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v8.c
+index dc74fa2..18fdb68 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v8.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v8.c
+@@ -96,11 +96,32 @@ static int kgd_set_pasid_vmid_mapping(struct amdgpu_device *adev, u32 pasid,
+ 	 */
+ 	uint32_t pasid_mapping = (pasid == 0) ? 0 : (uint32_t)pasid |
+ 			ATC_VMID0_PASID_MAPPING__VALID_MASK;
++	unsigned long end_jiffies;
+ 
+ 	WREG32(mmATC_VMID0_PASID_MAPPING + vmid, pasid_mapping);
+ 
+-	while (!(RREG32(mmATC_VMID_PASID_MAPPING_UPDATE_STATUS) & (1U << vmid)))
+-		cpu_relax();
++	if (amdgpu_kfd_topaz && adev->asic_type == CHIP_TOPAZ) {
++		/*
++		 * Iceland pairs GFX8 with GMC 7.4. Do not spin forever if the
++		 * ATC acknowledgement never arrives: time out and let the
++		 * caller fail the queue creation instead of hanging the box.
++		 */
++		end_jiffies = jiffies + msecs_to_jiffies(100);
++
++		while (!(RREG32(mmATC_VMID_PASID_MAPPING_UPDATE_STATUS) &
++			 (1U << vmid))) {
++			if (time_after(jiffies, end_jiffies)) {
++				pr_err("Topaz: ATC PASID mapping ack timeout (vmid %u, pasid %u)\n",
++				       vmid, pasid);
++				return -ETIME;
++			}
++			cpu_relax();
++		}
++	} else {
++		while (!(RREG32(mmATC_VMID_PASID_MAPPING_UPDATE_STATUS) &
++			 (1U << vmid)))
++			cpu_relax();
++	}
+ 	WREG32(mmATC_VMID_PASID_MAPPING_UPDATE_STATUS, 1U << vmid);
+ 
+ 	/* Mapping vmid to pasid also for IH block */
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+index c91638e..3257fcc 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -173,6 +173,7 @@ int amdgpu_vm_block_size = -1;
+ int amdgpu_vm_fault_stop;
+ int amdgpu_vm_update_mode = -1;
+ int amdgpu_exp_hw_support;
++int amdgpu_kfd_topaz;
+ int amdgpu_dc = -1;
+ int amdgpu_sched_jobs = 32;
+ int amdgpu_sched_hw_submission = 2;
+@@ -471,6 +472,15 @@ module_param_named(vm_update_mode, amdgpu_vm_update_mode, int, 0444);
+ MODULE_PARM_DESC(exp_hw_support, "experimental hw support (1 = enable, 0 = disable (default))");
+ module_param_named_unsafe(exp_hw_support, amdgpu_exp_hw_support, int, 0444);
+ 
++/**
++ * DOC: kfd_topaz (int)
++ * Enable the experimental KFD bring-up of Topaz/Iceland (Radeon 530, gfx802).
++ * This is a one-way switch: the value is read when the device probes and is
++ * read-only after the module is loaded (1 = enable, 0 = disable (default)).
++ */
++MODULE_PARM_DESC(kfd_topaz, "experimental KFD support for Topaz/Iceland (1 = enable, 0 = disable (default))");
++module_param_named(kfd_topaz, amdgpu_kfd_topaz, int, 0444);
++
+ /**
+  * DOC: dc (int)
+  * Disable/Enable Display Core driver for debugging (1 = enable, 0 = disable). The default is -1 (automatic for each asic).
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_device.c b/drivers/gpu/drm/amd/amdkfd/kfd_device.c
+index 8ff97bf..e6c429e 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_device.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_device.c
+@@ -242,7 +242,8 @@ static void kfd_device_info_init(struct kfd_dev *kfd,
+ 
+ 		if (asic_type != CHIP_KAVERI &&
+ 		    asic_type != CHIP_HAWAII &&
+-		    asic_type != CHIP_TONGA)
++		    asic_type != CHIP_TONGA &&
++		    asic_type != CHIP_TOPAZ)
+ 			kfd->device_info.supports_cwsr = true;
+ 
+ 		if (asic_type != CHIP_HAWAII && !vf)
+@@ -285,6 +286,21 @@ struct kfd_dev *kgd2kfd_probe(struct amdgpu_device *adev, bool vf)
+ 		if (!vf)
+ 			f2g = &gfx_v8_kfd2kgd;
+ 		break;
++	case CHIP_TOPAZ:
++		/*
++		 * Experimental, opt-in bring-up (amdgpu.kfd_topaz=1). Topaz is
++		 * gfx802 like Tonga, so reuse the gfx8 hooks. With the
++		 * parameter off, fall through to the stock "not supported"
++		 * message.
++		 */
++		if (!amdgpu_kfd_topaz)
++			break;
++		gfx_target_version = 80002;
++		if (!vf)
++			f2g = &gfx_v8_kfd2kgd;
++		dev_info(kfd_device,
++			 "Topaz experiment enabled: gfx802 KFD, CWSR off, NO_HWS, PCIe atomics policy override\n");
++		break;
+ 	case CHIP_FIJI:
+ 	case CHIP_POLARIS10:
+ 		gfx_target_version = 80003;
+@@ -758,8 +774,19 @@ bool kgd2kfd_device_init(struct kfd_dev *kfd,
+ 	 * supported.
+ 	 */
+ 	kfd->pci_atomic_requested = amdgpu_amdkfd_have_atomics_support(kfd->adev);
++	/*
++	 * Topaz experiment: this laptop's root port has no PCIe atomic
++	 * completer support, but the parameter explicitly asks for the
++	 * bring-up anyway. Keep pci_atomic_requested truthful so the IO-link
++	 * topology still advertises the missing atomics to user space.
++	 */
++	if (amdgpu_kfd_topaz && kfd->adev->asic_type == CHIP_TOPAZ &&
++	    !kfd->pci_atomic_requested)
++		dev_info(kfd_device,
++			 "Topaz experiment: ignoring the needs_pci_atomics rejection (root port has no atomics)\n");
+ 	if (!kfd->pci_atomic_requested &&
+ 	    kfd->device_info.needs_pci_atomics &&
++	    !(amdgpu_kfd_topaz && kfd->adev->asic_type == CHIP_TOPAZ) &&
+ 	    (!kfd->device_info.no_atomic_fw_version ||
+ 	     kfd->mec_fw_version < kfd->device_info.no_atomic_fw_version)) {
+ 		dev_info(kfd_device,
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c b/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c
+index 3ddf06c..20abbbf 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c
+@@ -536,7 +536,7 @@ static int allocate_vmid(struct device_queue_manager *dqm,
+ {
+ 	struct kfd_process_device *pdd = qpd_to_pdd(qpd);
+ 	struct device *dev = dqm->dev->adev->dev;
+-	int allocated_vmid = -1, i;
++	int allocated_vmid = -1, i, ret;
+ 
+ 	for (i = dqm->dev->vm_info.first_vmid_kfd;
+ 			i <= dqm->dev->vm_info.last_vmid_kfd; i++) {
+@@ -553,9 +553,15 @@ static int allocate_vmid(struct device_queue_manager *dqm,
+ 
+ 	pr_debug("vmid allocated: %d\n", allocated_vmid);
+ 
+-	dqm->vmid_pasid[allocated_vmid] = pdd->pasid;
++	/* The mapping ack can time out on the experimental Topaz path. */
++	ret = set_pasid_vmid_mapping(dqm, pdd->pasid, allocated_vmid);
++	if (ret) {
++		dev_err(dev, "failed to map pasid %u to vmid %d\n",
++			pdd->pasid, allocated_vmid);
++		return ret;
++	}
+ 
+-	set_pasid_vmid_mapping(dqm, pdd->pasid, allocated_vmid);
++	dqm->vmid_pasid[allocated_vmid] = pdd->pasid;
+ 
+ 	qpd->vmid = allocated_vmid;
+ 	q->properties.vmid = allocated_vmid;
+@@ -2933,6 +2939,7 @@ struct device_queue_manager *device_queue_manager_init(struct kfd_node *dev)
+ 	 *
+ 	 * FIXME: This argument also applies to Kaveri.
+ 	 */
++	case CHIP_TOPAZ:
+ 	case CHIP_TONGA:
+ 		dqm->sched_policy = KFD_SCHED_POLICY_NO_HWS;
+ 		break;
+@@ -3000,6 +3007,7 @@ struct device_queue_manager *device_queue_manager_init(struct kfd_node *dev)
+ 		break;
+ 
+ 	case CHIP_CARRIZO:
++	case CHIP_TOPAZ:	/* experimental: VI MQD/DQM, see amdgpu.kfd_topaz */
+ 	case CHIP_TONGA:
+ 	case CHIP_FIJI:
+ 	case CHIP_POLARIS10:
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_flat_memory.c b/drivers/gpu/drm/amd/amdkfd/kfd_flat_memory.c
+index e8da0b4..02fc36b 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_flat_memory.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_flat_memory.c
+@@ -403,6 +403,7 @@ int kfd_init_apertures(struct kfd_process *process)
+ 			case CHIP_KAVERI:
+ 			case CHIP_HAWAII:
+ 			case CHIP_CARRIZO:
++			case CHIP_TOPAZ:	/* experimental: VI aperture */
+ 			case CHIP_TONGA:
+ 			case CHIP_FIJI:
+ 			case CHIP_POLARIS10:
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_topology.c b/drivers/gpu/drm/amd/amdkfd/kfd_topology.c
+index 995f2c2..2fb24a1 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_topology.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_topology.c
+@@ -2133,6 +2133,11 @@ int kfd_topology_add_device(struct kfd_node *gpu)
+ 	case CHIP_KAVERI:
+ 	case CHIP_HAWAII:
+ 	case CHIP_TONGA:
++	case CHIP_TOPAZ:	/*
++				 * Provisional: Topaz follows Tonga's gfx802
++				 * doorbell generation; this HSA capability
++				 * value has not been validated on hardware.
++				 */
+ 		dev->node_props.capability |= ((HSA_CAP_DOORBELL_TYPE_PRE_1_0 <<
+ 			HSA_CAP_DOORBELL_TYPE_TOTALBITS_SHIFT) &
+ 			HSA_CAP_DOORBELL_TYPE_TOTALBITS_MASK);
+-- 
+2.56.1.windows.1

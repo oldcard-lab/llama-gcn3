@@ -1,0 +1,132 @@
+From b3c3d3eace1629a6b71cac8cca510e279d1ae151 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:28:07 -0600
+Subject: [PATCH] opencl: keep flash attention within AMD GCN's limits
+
+On AMD GCN (no subgroup shuffle, 32 KB local memory per work-group):
+- The quantized prefill split kernels (flash_attn_f32_q8_0.cl,
+  flash_attn_f32_q4_0.cl) reduce across N_SPLIT lanes with
+  sub_group_shuffle_xor / sub_group_shuffle and failed to compile at run
+  time. Without a shuffle, build the split variants with N_SPLIT=1 (each
+  work-item covers the whole K/V dimension; no cross-lane sum) and size
+  their work-groups to match. Devices with a shuffle are unchanged.
+- The f32/f16 prefill split kernel's no-shuffle fallback needs about
+  33 KB of local memory (DK=DV=64) and the prefill kernels use all 256
+  VGPRs plus scratch; the launch failed with CL_OUT_OF_RESOURCES and
+  aborted. supports_op now declines FLASH_ATTN_EXT with more than one
+  query row on AMD, so the scheduler places prefill attention elsewhere;
+  decode (one query row) stays on the GPU.
+
+Drafted by a Codex worker (gpt-6-luna); reviewed, to be verified with
+test-backend-ops -o FLASH_ATTN_EXT on the card.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 0f7010315927c989c3beb9b73dc20fdc5c7c755a)
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 29 +++++++++++++++++++++-------
+ 1 file changed, 22 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 7e60f2f..9de5e3e 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -7782,6 +7782,10 @@ static std::string ggml_opencl_fa_kernel_src(ggml_opencl_fa_variant v) {
+ #endif
+ }
+ 
++static int ggml_opencl_fa_effective_n_split(const ggml_backend_opencl_context * backend_ctx, int n_split) {
++    return backend_ctx->gpu_family == GPU_FAMILY::AMD && !backend_ctx->has_subgroup_shuffle ? 1 : n_split;
++}
++
+ static std::string ggml_opencl_fa_compile_opts(ggml_backend_opencl_context * backend_ctx,
+                                                 const ggml_opencl_fa_dim * cfg,
+                                                 ggml_opencl_fa_variant variant) {
+@@ -7799,7 +7803,7 @@ static std::string ggml_opencl_fa_compile_opts(ggml_backend_opencl_context * bac
+                           variant == FA_VARIANT_Q8_0_SPLIT    ||
+                           variant == FA_VARIANT_Q4_0_SPLIT;
+     if (is_split) {
+-        opts += " -D N_SPLIT=" + std::to_string(cfg->n_split);
++        opts += " -D N_SPLIT=" + std::to_string(ggml_opencl_fa_effective_n_split(backend_ctx, cfg->n_split));
+     }
+     // Shuffle define for the split tile paths AND the cluster-parallel decode
+     // kernel (q1_vec_mq_split_c8) in the plain F32_F16 program. Without it the
+@@ -7835,6 +7839,11 @@ static std::string ggml_opencl_fa_compile_opts(ggml_backend_opencl_context * bac
+     return opts;
+ }
+ 
++static int ggml_opencl_fa_n_split(const ggml_backend_opencl_context * backend_ctx,
++                                  const ggml_opencl_fa_dim * cfg) {
++    return ggml_opencl_fa_effective_n_split(backend_ctx, cfg->n_split);
++}
++
+ // only register when the kernel's required dispatch workgroup size is within
+ // the limit of the device's maximum workgroup size
+ static bool ggml_opencl_fa_kernel_fits_wg(ggml_backend_opencl_context * backend_ctx,
+@@ -8099,7 +8108,7 @@ static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_contex
+     if (err != CL_SUCCESS) { clReleaseProgram(prog); failed[split ? 1 : 0] = true; return false; }
+     target[dk_dv] = k;
+     if (split) {
+-        backend_ctx->fa.f32_f16_split_wg_size[dk_dv]       = cfg->bm * cfg->n_split;
++        backend_ctx->fa.f32_f16_split_wg_size[dk_dv]       = cfg->bm * ggml_opencl_fa_n_split(backend_ctx, cfg);
+         backend_ctx->fa.f32_f16_split_nkv_threshold[dk_dv] = cfg->nkv_split_threshold;
+     }
+     ggml_opencl_log_fa_kernel_spill(backend_ctx, k,
+@@ -8665,7 +8674,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
+             cl_kernel k;
+             CL_CHECK((k = clCreateKernel(prog, "flash_attn_f32_f16", &err), err));
+             backend_ctx->fa.f32_f16_split[{dk, dv}]               = k;
+-            backend_ctx->fa.f32_f16_split_wg_size[{dk, dv}]       = cfg->bm * cfg->n_split;
++            backend_ctx->fa.f32_f16_split_wg_size[{dk, dv}]       = cfg->bm * ggml_opencl_fa_n_split(backend_ctx, cfg);
+             backend_ctx->fa.f32_f16_split_nkv_threshold[{dk, dv}] = cfg->nkv_split_threshold;
+             break;
+         }
+@@ -8679,7 +8688,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
+             auto & split_bm     = is_q8 ? backend_ctx->fa.f32_q8_0_split_bm             : backend_ctx->fa.f32_q4_0_split_bm;
+             auto & split_thresh = is_q8 ? backend_ctx->fa.f32_q8_0_split_nkv_threshold  : backend_ctx->fa.f32_q4_0_split_nkv_threshold;
+             split[{dk, dv}]        = k;
+-            split_wg[{dk, dv}]     = cfg->bm * cfg->n_split;
++            split_wg[{dk, dv}]     = cfg->bm * ggml_opencl_fa_n_split(backend_ctx, cfg);
+             split_bm[{dk, dv}]     = cfg->bm;
+             split_thresh[{dk, dv}] = 0;  // quant prefill: always split
+             break;
+@@ -8744,7 +8753,7 @@ static bool ggml_opencl_ensure_fa_quant_split_override(
+         " -D DV=" + std::to_string(dv) +
+         " -D BLOCK_M=" + std::to_string(quant_bm) +
+         " -D BLOCK_N=" + std::to_string(cfg->bn) +
+-        " -D N_SPLIT=" + std::to_string(quant_n_split) +
++        " -D N_SPLIT=" + std::to_string(ggml_opencl_fa_effective_n_split(backend_ctx, quant_n_split)) +
+         " -D BLK_PREPASS_BM=" + std::to_string(cfg->bm);
+ 
+     const std::string src = ggml_opencl_fa_kernel_src(variant);
+@@ -8763,13 +8772,13 @@ static bool ggml_opencl_ensure_fa_quant_split_override(
+     if (is_q8_0) {
+         CL_CHECK((k = clCreateKernel(prog, "flash_attn_f32_q8_0", &err), err));
+         backend_ctx->fa.f32_q8_0_split[dk_dv]                = k;
+-        backend_ctx->fa.f32_q8_0_split_wg_size[dk_dv]        = quant_bm * quant_n_split;
++        backend_ctx->fa.f32_q8_0_split_wg_size[dk_dv]        = quant_bm * ggml_opencl_fa_effective_n_split(backend_ctx, quant_n_split);
+         backend_ctx->fa.f32_q8_0_split_bm[dk_dv]             = quant_bm;
+         backend_ctx->fa.f32_q8_0_split_nkv_threshold[dk_dv]  = 0;
+     } else {
+         CL_CHECK((k = clCreateKernel(prog, "flash_attn_f32_q4_0", &err), err));
+         backend_ctx->fa.f32_q4_0_split[dk_dv]                = k;
+-        backend_ctx->fa.f32_q4_0_split_wg_size[dk_dv]        = quant_bm * quant_n_split;
++        backend_ctx->fa.f32_q4_0_split_wg_size[dk_dv]        = quant_bm * ggml_opencl_fa_effective_n_split(backend_ctx, quant_n_split);
+         backend_ctx->fa.f32_q4_0_split_bm[dk_dv]             = quant_bm;
+         backend_ctx->fa.f32_q4_0_split_nkv_threshold[dk_dv]  = 0;
+     }
+@@ -12356,6 +12365,12 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+             const ggml_tensor * k = op->src[1];
+             const ggml_tensor * v = op->src[2];
+ 
++            // Radeon GCN prefill FA kernels exceed the target's launch resources.
++            // Let the scheduler place these ops on a backend that can run them.
++            if (backend_ctx->gpu_family == GPU_FAMILY::AMD && q->ne[1] > 1) {
++                return false;
++            }
++
+             const int dk = q->ne[0];
+             const int dv = v->ne[0];
+ 
+-- 
+2.56.1.windows.1
+

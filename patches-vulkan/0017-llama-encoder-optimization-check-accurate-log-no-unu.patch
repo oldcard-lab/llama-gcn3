@@ -1,0 +1,107 @@
+From 155bafd617da016498d8deabb261c3a1b49273be Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:33:16 -0600
+Subject: [PATCH 17/17] llama: encoder optimization check: accurate log, no
+ unused probe context
+
+When a scheduler backend can run flash attention and is not Vulkan/CPU
+the no-cache encoder optimizations are disabled; the log now says so and
+that LLAMA_ENC_MASK_EXACT/LLAMA_ENC_KV_F32 then have no effect, and the
+two per-variable messages are only printed when the backend check passed
+(they blamed the variables before). The probe context the check
+allocated was never used and is gone.
+---
+ src/llama-context.cpp | 36 +++++++++++-------------------------
+ 1 file changed, 11 insertions(+), 25 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 0d487233..6d191169 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -186,7 +186,7 @@ static bool enc_device_is_vulkan_or_cpu(ggml_backend_dev_t dev) {
+ // ctx_other, an accelerator or an RPC backend can all be considered. GPUs, RPC (reported as a
+ // GPU), meta devices and every accelerator except BLAS are treated as FA targets (no probe can
+ // prove an accelerator rejects every encoder shape).
+-static bool enc_backend_can_run_fa(ggml_backend_t backend, ggml_context * ctx_probe) {
++static bool enc_backend_can_run_fa(ggml_backend_t backend) {
+     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+     if (dev == nullptr) {
+         return true;
+@@ -194,8 +194,8 @@ static bool enc_backend_can_run_fa(ggml_backend_t backend, ggml_context * ctx_pr
+     if (enc_device_is_vulkan_or_cpu(dev)) {
+         return true;
+     }
+-    // a GPU (or a meta device wrapping GPUs) is a flash-attention target even if the
+-    // minimal probe below happens not to match its shape restrictions
++    // a GPU (or a meta device wrapping GPUs) is a flash-attention target: no single
++    // probe shape could prove that it never accepts an encoder's flash attention
+     const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev); // the function hides the enum's name
+     if (type == GGML_BACKEND_DEVICE_TYPE_GPU ||
+         type == GGML_BACKEND_DEVICE_TYPE_IGPU ||
+@@ -206,7 +206,6 @@ static bool enc_backend_can_run_fa(ggml_backend_t backend, ggml_context * ctx_pr
+     // Accelerators: no single probe shape can prove an accelerator will never accept some encoder's flash-attention
+     // node (a loadable accelerator could reject one shape and accept another), so every accelerator counts as a
+     // flash-attention target, which keeps both switches off, except BLAS, which only runs matrix products.
+-    GGML_UNUSED(ctx_probe);
+     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+     const char * reg_name = reg ? ggml_backend_reg_name(reg) : nullptr;
+     return !(reg_name != nullptr && strcmp(reg_name, "BLAS") == 0);
+@@ -222,27 +221,13 @@ static bool enc_backend_can_run_fa(ggml_backend_t backend, ggml_context * ctx_pr
+ // relative-position bias keeps it on non-flash attention, so the F32 K/V switch has no effect
+ // there.
+ static bool enc_opt_backends_ok(const std::vector<ggml_backend_ptr> & backends) {
+-    ggml_init_params ip = {
+-        /*.mem_size   =*/ 64*1024,
+-        /*.mem_buffer =*/ nullptr,
+-        /*.no_alloc   =*/ true,
+-    };
+-    ggml_context * ctx_probe = ggml_init(ip);
+-    if (ctx_probe == nullptr) {
+-        return false;
+-    }
+-
+-    bool ok = true;
+     for (const auto & backend : backends) {
+-        if (enc_backend_can_run_fa(backend.get(), ctx_probe) &&
++        if (enc_backend_can_run_fa(backend.get()) &&
+             !enc_device_is_vulkan_or_cpu(ggml_backend_get_device(backend.get()))) {
+-            ok = false;
+-            break;
++            return false;
+         }
+     }
+-
+-    ggml_free(ctx_probe);
+-    return ok;
++    return true;
+ }
+ 
+ llama_context::llama_context(
+@@ -600,19 +585,20 @@ llama_context::llama_context(
+         {
+             const bool backends_ok = enc_opt_backends_ok(backends);
+             if (!backends_ok) {
+-                LLAMA_LOG_INFO("%s: flash attention can run on a non-Vulkan/CPU backend, "
+-                        "disabling the no-cache encoder optimizations\n", __func__);
++                LLAMA_LOG_INFO("%s: flash attention can run on a scheduler backend that is not "
++                        "Vulkan/CPU, disabling the no-cache encoder optimizations "
++                        "(LLAMA_ENC_MASK_EXACT and LLAMA_ENC_KV_F32 have no effect)\n", __func__);
+             }
+ 
+             const char * LLAMA_ENC_MASK_EXACT = getenv("LLAMA_ENC_MASK_EXACT");
+             cparams.enc_mask_exact = (LLAMA_ENC_MASK_EXACT ? (atoi(LLAMA_ENC_MASK_EXACT) != 0) : true) && backends_ok;
+-            if (!cparams.enc_mask_exact && LLAMA_ENC_MASK_EXACT) {
++            if (!cparams.enc_mask_exact && backends_ok && LLAMA_ENC_MASK_EXACT) {
+                 LLAMA_LOG_INFO("%s: LLAMA_ENC_MASK_EXACT set, padding the no-cache KQ mask to 256\n", __func__);
+             }
+ 
+             const char * LLAMA_ENC_KV_F32 = getenv("LLAMA_ENC_KV_F32");
+             cparams.enc_kv_f32 = (LLAMA_ENC_KV_F32 ? (atoi(LLAMA_ENC_KV_F32) != 0) : true) && backends_ok;
+-            if (!cparams.enc_kv_f32 && LLAMA_ENC_KV_F32) {
++            if (!cparams.enc_kv_f32 && backends_ok && LLAMA_ENC_KV_F32) {
+                 LLAMA_LOG_INFO("%s: LLAMA_ENC_KV_F32 set, casting no-cache FA K/V to F16\n", __func__);
+             }
+         }
+-- 
+2.56.1.windows.1
+

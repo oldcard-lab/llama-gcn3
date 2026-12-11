@@ -1,0 +1,48 @@
+From d70b49cc681d5f4d682efc211ff67d9a9b4dbc35 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:42:43 -0600
+Subject: [PATCH] opencl: use the row-broadcast ADD/MUL kernels only for
+ full-width rows
+
+ggml_cl_add and ggml_cl_mul chose kernel_add_row / kernel_mul_row when
+src1 was a single row, without checking that the row is as wide as
+src0. Those kernels wrap the src1 index by the dst row length, so a
+src1 row repeated along dim 0 (ne10 < ne00) was read out of bounds.
+test-backend-ops ADD_{SILU,SIGMOID,SOFTPLUS}_MUL layout=rep_ne0 failed
+with errors of 1.2-2.2. Require ne10 == ne00; dim-0 repeats now take the
+general kernels, which index src1 with i0 % ne10.
+
+Upstream bug, not specific to AMD. Root cause traced by a Codex worker
+(gpt-6-luna); reviewed and verified against kernels/add.cl.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit a52bfbc0c635dc87a6b806ec153d9b96747ba106)
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index ba05366..1ec837a 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -18537,7 +18537,7 @@ static void ggml_cl_add(ggml_backend_t backend, const ggml_tensor * src0, const
+ 
+     cl_kernel kernel;
+ 
+-    const bool bcast_row = ggml_is_contiguous(src0) && ggml_nelements(src1) == ne10 && ggml_is_contiguous(src1) && ne00 % 4 == 0 && ne10 % 4 == 0;
++    const bool bcast_row = ggml_is_contiguous(src0) && ggml_nelements(src1) == ne10 && ne10 == ne00 && ggml_is_contiguous(src1) && ne00 % 4 == 0;
+ 
+     if (bcast_row) {
+         GGML_ASSERT(ggml_is_contiguous(src0));
+@@ -18789,7 +18789,7 @@ static void ggml_cl_mul(ggml_backend_t backend, const ggml_tensor * src0, const
+     bool bcast_row = false;
+     cl_kernel kernel;
+ 
+-    if (ggml_nelements(src1) == ne10 && ggml_is_contiguous(src1) && ne00 % 4 == 0 && ne10 % 4 == 0) {
++    if (ggml_nelements(src1) == ne10 && ne10 == ne00 && ggml_is_contiguous(src1) && ne00 % 4 == 0) {
+         GGML_ASSERT(ggml_is_contiguous(src0));
+ 
+         // src1 is a row
+-- 
+2.56.1.windows.1
+

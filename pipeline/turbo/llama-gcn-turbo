@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# CPU turbo switch for the GPU-only serving profiles (run as root, through sudo -n, by serve.sh and the user unit).
+#   llama-gcn-turbo off PID        PID (a serve.sh) holds turbo off; the first holder saves the original state
+#   llama-gcn-turbo release PID    PID no longer needs it; the original state comes back when no live holder is left
+#   llama-gcn-turbo release-dead   drop holders whose process is gone (the unit's ExecStopPost), restoring if none left
+#   llama-gcn-turbo status         print the state and the holders
+# Why: on the test laptop the CPU and the GPU share one cooler. With turbo off the CPU stops heating it, the GPU
+# keeps its clock, and CPU work beside the GPU server costs chat far less (docs/RESULTS-PUBLIC.md).
+# It slows anything the CPU computes, so only GPU-only profiles use it.
+# Writes only intel_pstate/no_turbo or cpufreq/boost and its own state under /run (tmpfs: a reboot clears it).
+# Every state change holds an exclusive lock, and turbo is changed only after the original state is saved.
+set -euo pipefail
+umask 077
+NT=/sys/devices/system/cpu/intel_pstate/no_turbo   # 1 = turbo off
+BOOST=/sys/devices/system/cpu/cpufreq/boost          # 0 = turbo off (acpi-cpufreq, amd-pstate)
+DIR=/run/llama-gcn-turbo                            # holders/<pid>, saved ("<file> <original 0|1>"), lock
+LOCK=$DIR/lock
+
+usage() { echo "usage: llama-gcn-turbo off PID | release PID | release-dead | status" >&2; exit 2; }
+valid_pid() { [[ ${1:-} =~ ^[1-9][0-9]{0,9}$ ]]; }
+
+knob() {  # sets FILE and OFFVAL, or fails
+  if [ -w "$NT" ]; then FILE=$NT; OFFVAL=1; return 0; fi
+  if [ -w "$BOOST" ]; then FILE=$BOOST; OFFVAL=0; return 0; fi
+  echo "llama-gcn-turbo: no writable turbo control (intel_pstate/no_turbo or cpufreq/boost)" >&2
+  return 1
+}
+
+read01() {  # FILE -> prints 0 or 1, or fails
+  local v
+  v=$(cat "$1") || return 1
+  case "$v" in 0|1) printf '%s\n' "$v" ;; *) echo "llama-gcn-turbo: unexpected value '$v' in $1" >&2; return 1 ;; esac
+}
+
+start_time() {  # PID -> the process start time (/proc/PID/stat field 22), or fails
+  local s
+  s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  s=${s##*) }                       # drop "pid (comm) ", comm may contain spaces
+  set -f; set -- $s; set +f
+  [ $# -ge 20 ] || return 1
+  [ "$1" != Z ] || return 1         # a zombie (field 3, the state) counts as gone
+  printf '%s\n' "${20}"             # field 22 overall = field 20 after pid and comm
+}
+
+prune_dead() {  # drop holders whose process is gone, or whose PID now belongs to another process
+  local h p rec now
+  for h in "$DIR"/holders/*; do
+    [ -e "$h" ] || continue
+    p=${h##*/}
+    rec=$(cat "$h" 2>/dev/null || true)
+    if ! valid_pid "$p" || ! now=$(start_time "$p") || [ "$now" != "$rec" ]; then rm -f -- "$h"; fi
+  done
+}
+
+restore_if_free() {  # with the lock held: restore the saved state when no holder is left
+  local file val offv
+  if compgen -G "$DIR/holders/*" > /dev/null; then return 0; fi
+  [ -f "$DIR/saved" ] || return 0
+  read -r file val < "$DIR/saved" || { echo "llama-gcn-turbo: unreadable saved state" >&2; return 1; }
+  case "$file" in "$NT") offv=1 ;; "$BOOST") offv=0 ;; *) echo "llama-gcn-turbo: bad saved state" >&2; return 1 ;; esac
+  case "$val" in 0|1) ;; *) echo "llama-gcn-turbo: bad saved value" >&2; return 1 ;; esac
+  # No read of the current state (a failed read must not skip the restore). If the original was "off",
+  # there is nothing to undo: drop the record and leave the knob as it is (this also keeps a state someone set
+  # by hand after a crash). If it was "on", write it back; on a write failure keep the record.
+  if [ "$val" = "$offv" ]; then
+    rm -f -- "$DIR/saved"
+    echo "turbo: original state was off; left as is ($file = $(cat "$file" 2>/dev/null || echo '?'))"
+    return 0
+  fi
+  printf '%s\n' "$val" > "$file" || { echo "llama-gcn-turbo: restore write failed; record kept" >&2; return 1; }
+  rm -f -- "$DIR/saved"
+  echo "turbo restored ($file = $(cat "$file"))"
+}
+
+cmd=${1:-}; arg=${2:-}
+case "$cmd" in
+  off|release) [ $# -eq 2 ] && valid_pid "$arg" || usage ;;
+  release-dead|status) [ $# -eq 1 ] || usage ;;
+  restore) [ $# -eq 1 ] || usage; cmd=release-dead ;;   # the first version's command, for a serve.sh started before an upgrade
+  *) usage ;;
+esac
+
+mkdir -p "$DIR/holders"
+exec 9> "$LOCK"
+flock -w 30 9 || { echo "llama-gcn-turbo: lock busy" >&2; exit 1; }
+
+# The first helper version kept its record at /run/llama-gcn-turbo.saved: adopt it once, so an upgrade
+# during a hold does not record "off" as the original state.
+if [ -f /run/llama-gcn-turbo.saved ] && [ ! -f "$DIR/saved" ]; then
+  mv -f -- /run/llama-gcn-turbo.saved "$DIR/saved"
+fi
+
+case "$cmd" in
+  off)
+    knob
+    holder_start=$(start_time "$arg") || { echo "llama-gcn-turbo: process $arg is not running" >&2; exit 1; }
+    prune_dead
+    # A record left by a crashed run, with no live holder: restore_if_free puts the original back if turbo is
+    # still off, or keeps a state someone set since and drops the record.
+    restore_if_free
+    if [ ! -f "$DIR/saved" ]; then
+      orig=$(read01 "$FILE")
+      printf '%s %s\n' "$FILE" "$orig" > "$DIR/saved.tmp"
+      mv -f -- "$DIR/saved.tmp" "$DIR/saved"
+      read -r chk_file chk_val < "$DIR/saved"
+      [ "$chk_file" = "$FILE" ] && [ "$chk_val" = "$orig" ] || { echo "llama-gcn-turbo: save failed" >&2; exit 1; }
+    fi
+    printf '%s\n' "$OFFVAL" > "$FILE"
+    # The holder marker comes after the change: a failed write leaves no holder behind.
+    printf '%s\n' "$holder_start" > "$DIR/holders/$arg"
+    echo "turbo off ($FILE = $(cat "$FILE")), holder $arg"
+    ;;
+  release)
+    rm -f -- "$DIR/holders/$arg"
+    prune_dead
+    restore_if_free
+    ;;
+  release-dead)
+    prune_dead
+    restore_if_free
+    ;;
+  status)
+    if knob; then
+      v=$(cat "$FILE")
+      if [ "$v" = "$OFFVAL" ]; then echo "turbo off ($FILE = $v)"; else echo "turbo on ($FILE = $v)"; fi
+    fi
+    [ -f "$DIR/saved" ] && echo "saved: $(cat "$DIR/saved")"
+    echo "holders: $(ls "$DIR/holders" 2>/dev/null | tr '\n' ' ')"
+    ;;
+esac

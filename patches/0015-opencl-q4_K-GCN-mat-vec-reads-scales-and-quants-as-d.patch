@@ -1,0 +1,72 @@
+From de65d76528e585cf20da2703d7efe2444e74e94f Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 08:57:28 -0600
+Subject: [PATCH] opencl: q4_K GCN mat-vec reads scales and quants as dwords
+
+The 12 scale bytes per superblock load as three dwords and the 6-bit scale/min pairs unpack with
+shifts; quants load one dword per chunk. Replaces per-byte gathers. 77 VGPRs (was 78), no
+scratch; MUL_MAT q4_K 115/115 on the Radeon 530.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../kernels/mul_mv_q4_k_f32_flat.cl           | 32 +++++++++++++------
+ 1 file changed, 22 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32_flat.cl
+index 2097edd..b5ebc99 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32_flat.cl
+@@ -265,6 +265,7 @@ kernel void kernel_mul_mv_q4_K_f32_flat_gcn(
+     const int byte_lane = block_lane % 8;
+     const int first_chunk = block_lane / 8;
+     const int g0 = 2 * first_chunk;
++    const uint sh = 8 * g0;  // bit offset of scale byte g0 inside a scale dword
+ 
+     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f, acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+ 
+@@ -282,21 +283,32 @@ kernel void kernel_mul_mv_q4_K_f32_flat_gcn(
+             const float s1lo = y1lo.s0 + y1lo.s1 + y1lo.s2 + y1lo.s3;
+             const float s1hi = y1hi.s0 + y1hi.s1 + y1hi.s2 + y1hi.s3;
+ 
++// Scales and mins: the 12 scale bytes are three dwords (u0 = bytes 0-3, u1 = 4-7, u2 = 8-11; the
++// flat scale plane is 12 bytes per superblock, so dword-aligned). This lane needs groups g0, g0+1
++// (bytes g0, g0+1 of u0/u1) and g0+4, g0+5 (bytes g0, g0+1 of u2 plus the top two bits of u0/u1).
++// After a >> (8*g0) the two bytes sit in bits 0-15. Quants: one dword per chunk instead of a
++// uchar vload4 (byte loads on this compiler).
+ #define Q4K_GCN_ROW(R, ACC)                                                                  \
+             if ((R) < nrows) {                                                               \
+                 const uint blk = blk0 + (R) * row_stride + row_block;                        \
+-                global uchar * sc = src0_s + blk * K_SCALE_SIZE;                             \
+-                global uchar * q  = src0_q + blk * (QK_K / 2) + 4 * byte_lane;               \
++                global const uint * sc32 = (global const uint *)(src0_s + blk * K_SCALE_SIZE); \
++                global const uint * q32  = (global const uint *)(src0_q + blk * (QK_K / 2)) + byte_lane; \
+                 const float d  = convert_float(src0_d[blk]);                                 \
+                 const float dm = convert_float(src0_dm[blk]);                                \
+-                const uint4 qa = convert_uint4(vload4(0, q + 32 * first_chunk));             \
+-                const uint4 qb = convert_uint4(vload4(0, q + 32 * (first_chunk + 2)));       \
+-                ACC += d * ((float)q4k_scale(sc, g0)     * dot(convert_float4(qa & (uint4)(0x0f)), y0lo)   \
+-                          + (float)q4k_scale(sc, g0 + 1) * dot(convert_float4(qa >> 4),            y0hi)   \
+-                          + (float)q4k_scale(sc, g0 + 4) * dot(convert_float4(qb & (uint4)(0x0f)), y1lo)   \
+-                          + (float)q4k_scale(sc, g0 + 5) * dot(convert_float4(qb >> 4),            y1hi))  \
+-                     - dm * ((float)q4k_min(sc, g0)     * s0lo + (float)q4k_min(sc, g0 + 1) * s0hi         \
+-                           + (float)q4k_min(sc, g0 + 4) * s1lo + (float)q4k_min(sc, g0 + 5) * s1hi);       \
++                const uint a0 = sc32[0] >> sh, a1 = sc32[1] >> sh, a2 = sc32[2] >> sh;       \
++                const uint wa = q32[8 * first_chunk];                                        \
++                const uint wb = q32[8 * (first_chunk + 2)];                                  \
++                const float4 qal = (float4)(wa & 15, (wa >> 8) & 15, (wa >> 16) & 15, (wa >> 24) & 15);         \
++                const float4 qah = (float4)((wa >> 4) & 15, (wa >> 12) & 15, (wa >> 20) & 15, wa >> 28);         \
++                const float4 qbl = (float4)(wb & 15, (wb >> 8) & 15, (wb >> 16) & 15, (wb >> 24) & 15);         \
++                const float4 qbh = (float4)((wb >> 4) & 15, (wb >> 12) & 15, (wb >> 20) & 15, wb >> 28);         \
++                ACC += d * ((float)(a0 & 63)                                * dot(qal, y0lo)                     \
++                          + (float)((a0 >> 8) & 63)                         * dot(qah, y0hi)                     \
++                          + (float)((a2 & 15) | ((a0 & 0xc0) >> 2))         * dot(qbl, y1lo)                     \
++                          + (float)(((a2 >> 8) & 15) | ((a0 >> 10) & 0x30)) * dot(qbh, y1hi))                    \
++                     - dm * ((float)(a1 & 63) * s0lo + (float)((a1 >> 8) & 63) * s0hi                            \
++                           + (float)(((a2 >> 4) & 15) | ((a1 & 0xc0) >> 2))  * s1lo                              \
++                           + (float)(((a2 >> 12) & 15) | ((a1 >> 10) & 0x30)) * s1hi);                           \
+             }
+             Q4K_GCN_ROW(0, acc0)
+             Q4K_GCN_ROW(1, acc1)
+-- 
+2.56.1.windows.1
+

@@ -1,0 +1,269 @@
+From 234db1cfddde0d32c9d8f6504df1180c1dd242d0 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 19:33:25 -0600
+Subject: [PATCH 3/4] amdkfd Topaz: fixes (stock NO_HWS ordering, poisoned
+ VMID on timeout, reject SDMA queues, skip HIQ dump, param==1)
+
+
+Assisted-by: GLM-5.3 via OpenCode Go (drafts)
+Assisted-by: SubQ Savant 1.4 (code)
+Assisted-by: Codex gpt-6.2-astra (review)
+Assisted-by: AGY gemini-4-neon-high (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c    | 12 ++-
+ drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h    |  6 ++
+ .../gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v8.c |  2 +-
+ drivers/gpu/drm/amd/amdkfd/kfd_chardev.c      | 15 +++
+ drivers/gpu/drm/amd/amdkfd/kfd_device.c       |  6 +-
+ .../drm/amd/amdkfd/kfd_device_queue_manager.c | 91 +++++++++++++------
+ 6 files changed, 101 insertions(+), 31 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c
+index 99f2a13..0118563 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c
+@@ -44,6 +44,16 @@ uint64_t amdgpu_amdkfd_total_mem_size;
+ 
+ static bool kfd_initialized;
+ 
++/*
++ * Gate for the experimental Topaz/Iceland KFD bring-up: enabled only by
++ * the exact value amdgpu.kfd_topaz == 1 on a Topaz ASIC. Every other
++ * parameter value keeps stock behaviour.
++ */
++bool amdgpu_kfd_topaz_enabled(struct amdgpu_device *adev)
++{
++	return amdgpu_kfd_topaz == 1 && adev->asic_type == CHIP_TOPAZ;
++}
++
+ int amdgpu_amdkfd_init(void)
+ {
+ 	struct sysinfo si;
+@@ -211,7 +221,7 @@ void amdgpu_amdkfd_device_init(struct amdgpu_device *adev)
+ 		 * NO_HWS allocator would eventually overwrite it (Codex
+ 		 * review finding 1).
+ 		 */
+-		if (amdgpu_kfd_topaz && adev->asic_type == CHIP_TOPAZ) {
++		if (amdgpu_kfd_topaz_enabled(adev)) {
+ 			if (adev->gfx.mec.num_mec == 1 &&
+ 			    adev->gfx.kiq[0].ring.me) {
+ 				struct amdgpu_ring *kiq_ring =
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h
+index b3bf797..5fc9b62 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h
+@@ -43,9 +43,15 @@ extern uint64_t amdgpu_amdkfd_total_mem_size;
+ /*
+  * Experimental Topaz/Iceland KFD bring-up. Backed by the amdgpu.kfd_topaz
+  * module parameter (read-only after load); zero keeps stock behaviour.
++ * Only the exact value 1 enables it; every other value (negative or
++ * above one) is treated as disabled.
+  */
+ extern int amdgpu_kfd_topaz;
+ 
++struct amdgpu_device;
++
++bool amdgpu_kfd_topaz_enabled(struct amdgpu_device *adev);
++
+ /* amdgpu_amdkfd_gfx_v8.c: gfx8 hook table for Topaz/Iceland, whose SDMA 2.4
+  * register layout differs from Tonga/Polaris in the hqd_sdma_dump path.
+  */
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v8.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v8.c
+index 5e858ff..dc51aea 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v8.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gfx_v8.c
+@@ -100,7 +100,7 @@ static int kgd_set_pasid_vmid_mapping(struct amdgpu_device *adev, u32 pasid,
+ 
+ 	WREG32(mmATC_VMID0_PASID_MAPPING + vmid, pasid_mapping);
+ 
+-	if (amdgpu_kfd_topaz && adev->asic_type == CHIP_TOPAZ) {
++	if (amdgpu_kfd_topaz_enabled(adev)) {
+ 		/*
+ 		 * Iceland pairs GFX8 with GMC 7.4. Do not spin forever if the
+ 		 * ATC acknowledgement never arrives: time out and let the
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_chardev.c b/drivers/gpu/drm/amd/amdkfd/kfd_chardev.c
+index 462a32a..3911546 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_chardev.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_chardev.c
+@@ -352,6 +352,21 @@ static int kfd_ioctl_create_queue(struct file *filep, struct kfd_process *p,
+ 		goto err_bind_process;
+ 	}
+ 
++	/*
++	 * Experimental Topaz runs NO_HWS, whose queue allocation has no
++	 * SDMA path: an SDMA queue would load with an unallocated hardware
++	 * tuple. Allow compute PM4/AQL queues only.
++	 */
++	if (amdgpu_kfd_topaz_enabled(dev->adev) &&
++	    (q_properties.type == KFD_QUEUE_TYPE_SDMA ||
++	     q_properties.type == KFD_QUEUE_TYPE_SDMA_XGMI ||
++	     q_properties.type == KFD_QUEUE_TYPE_SDMA_BY_ENG_ID)) {
++		err = -EINVAL;
++		pr_err("Topaz experiment: SDMA queue type %d rejected; compute PM4/AQL only\n",
++		       q_properties.type);
++		goto err_sdma_engine_id;
++	}
++
+ 	if (q_properties.type == KFD_QUEUE_TYPE_SDMA_BY_ENG_ID) {
+ 		int max_sdma_eng_id = kfd_get_num_sdma_engines(dev) +
+ 				      kfd_get_num_xgmi_sdma_engines(dev) - 1;
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_device.c b/drivers/gpu/drm/amd/amdkfd/kfd_device.c
+index 30945d3..a2f547b 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_device.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_device.c
+@@ -295,7 +295,7 @@ struct kfd_dev *kgd2kfd_probe(struct amdgpu_device *adev, bool vf)
+ 		 * parameter off, fall through to the stock "not supported"
+ 		 * message.
+ 		 */
+-		if (!amdgpu_kfd_topaz)
++		if (!amdgpu_kfd_topaz_enabled(adev))
+ 			break;
+ 		gfx_target_version = 80002;
+ 		if (!vf)
+@@ -782,13 +782,13 @@ bool kgd2kfd_device_init(struct kfd_dev *kfd,
+ 	 * bring-up anyway. Keep pci_atomic_requested truthful so the IO-link
+ 	 * topology still advertises the missing atomics to user space.
+ 	 */
+-	if (amdgpu_kfd_topaz && kfd->adev->asic_type == CHIP_TOPAZ &&
++	if (amdgpu_kfd_topaz_enabled(kfd->adev) &&
+ 	    !kfd->pci_atomic_requested)
+ 		dev_info(kfd_device,
+ 			 "Topaz experiment: ignoring the needs_pci_atomics rejection (root port has no atomics)\n");
+ 	if (!kfd->pci_atomic_requested &&
+ 	    kfd->device_info.needs_pci_atomics &&
+-	    !(amdgpu_kfd_topaz && kfd->adev->asic_type == CHIP_TOPAZ) &&
++	    !amdgpu_kfd_topaz_enabled(kfd->adev) &&
+ 	    (!kfd->device_info.no_atomic_fw_version ||
+ 	     kfd->mec_fw_version < kfd->device_info.no_atomic_fw_version)) {
+ 		dev_info(kfd_device,
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c b/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c
+index 20abbbf..60a7423 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c
+@@ -553,16 +553,28 @@ static int allocate_vmid(struct device_queue_manager *dqm,
+ 
+ 	pr_debug("vmid allocated: %d\n", allocated_vmid);
+ 
+-	/* The mapping ack can time out on the experimental Topaz path. */
+-	ret = set_pasid_vmid_mapping(dqm, pdd->pasid, allocated_vmid);
+-	if (ret) {
+-		dev_err(dev, "failed to map pasid %u to vmid %d\n",
+-			pdd->pasid, allocated_vmid);
+-		return ret;
+-	}
+-
+ 	dqm->vmid_pasid[allocated_vmid] = pdd->pasid;
+ 
++	if (amdgpu_kfd_topaz_enabled(dqm->dev->adev)) {
++		/*
++		 * Experimental Topaz path: the ATC mapping ack can time
++		 * out. vmid_pasid[] was already published above and is kept
++		 * on failure, so this VMID is never handed out again until
++		 * the module is reloaded.
++		 */
++		ret = set_pasid_vmid_mapping(dqm, pdd->pasid, allocated_vmid);
++		if (ret) {
++			dev_err(dev, "Topaz: mapping pasid %u to vmid %d failed (%d); keeping vmid %d unusable\n",
++				pdd->pasid, allocated_vmid, ret, allocated_vmid);
++			return ret;
++		}
++	} else {
++		/* Stock NO_HWS behaviour: vmid_pasid[] is published before
++		 * programming and the mapping result is ignored.
++		 */
++		set_pasid_vmid_mapping(dqm, pdd->pasid, allocated_vmid);
++	}
++
+ 	qpd->vmid = allocated_vmid;
+ 	q->properties.vmid = allocated_vmid;
+ 
+@@ -606,10 +618,11 @@ static int flush_texture_cache_nocpsch(struct kfd_node *kdev,
+ }
+ 
+ static void deallocate_vmid(struct device_queue_manager *dqm,
+-				struct qcm_process_device *qpd,
+-				struct queue *q)
++			struct qcm_process_device *qpd,
++			struct queue *q)
+ {
+ 	struct device *dev = dqm->dev->adev->dev;
++	int ret;
+ 
+ 	/* On GFX v7, CP doesn't flush TC at dequeue */
+ 	if (q->device->adev->asic_type == CHIP_HAWAII)
+@@ -618,8 +631,26 @@ static void deallocate_vmid(struct device_queue_manager *dqm,
+ 
+ 	kfd_flush_tlb(qpd_to_pdd(qpd), TLB_FLUSH_LEGACY);
+ 
+-	/* Release the vmid mapping */
+-	set_pasid_vmid_mapping(dqm, 0, qpd->vmid);
++	/* Release the vmid mapping. Stock ignores the callback result and
++	 * clears ownership unconditionally; only the experimental Topaz
++	 * branch can fail, and then the VMID must never be reused.
++	 */
++	if (amdgpu_kfd_topaz_enabled(dqm->dev->adev)) {
++		ret = set_pasid_vmid_mapping(dqm, 0, qpd->vmid);
++		if (ret) {
++			/* Unmap timed out: the VMID state is uncertain. Keep
++			 * the vmid_pasid[] ownership so the allocator never
++			 * hands this VMID out again (until module reload).
++			 */
++			dev_err(dev, "Topaz: unmapping vmid %u failed (%d); keeping vmid %u unusable\n",
++				qpd->vmid, ret, qpd->vmid);
++			qpd->vmid = 0;
++			q->properties.vmid = 0;
++			return;
++		}
++	} else {
++		set_pasid_vmid_mapping(dqm, 0, qpd->vmid);
++	}
+ 	dqm->vmid_pasid[qpd->vmid] = 0;
+ 
+ 	qpd->vmid = 0;
+@@ -3683,21 +3714,29 @@ int dqm_debugfs_hqds(struct seq_file *m, void *data)
+ 	}
+ 
+ 	for_each_inst(xcc_id, xcc_mask) {
+-		r = dqm->dev->kfd2kgd->hqd_dump(dqm->dev->adev,
+-						KFD_CIK_HIQ_PIPE,
+-						KFD_CIK_HIQ_QUEUE, &dump,
+-						&n_regs, xcc_id);
+-		if (!r) {
+-			seq_printf(
+-				m,
+-				"   Inst %d, HIQ on MEC %d Pipe %d Queue %d\n",
+-				xcc_id,
+-				KFD_CIK_HIQ_PIPE / get_pipes_per_mec(dqm) + 1,
+-				KFD_CIK_HIQ_PIPE % get_pipes_per_mec(dqm),
+-				KFD_CIK_HIQ_QUEUE);
+-			seq_reg_dump(m, dump, n_regs);
++		/*
++		 * KFD programs an HIQ only under HWS scheduling. The fixed
++		 * KFD_CIK_HIQ_PIPE (4) maps to MEC2, which single-MEC parts
++		 * like Topaz do not implement, so skip it there (other ASICs
++		 * keep the stock dump).
++		 */
++		if (!amdgpu_kfd_topaz_enabled(dqm->dev->adev)) {
++			r = dqm->dev->kfd2kgd->hqd_dump(dqm->dev->adev,
++							KFD_CIK_HIQ_PIPE,
++							KFD_CIK_HIQ_QUEUE, &dump,
++							&n_regs, xcc_id);
++			if (!r) {
++				seq_printf(
++					m,
++					"   Inst %d, HIQ on MEC %d Pipe %d Queue %d\n",
++					xcc_id,
++					KFD_CIK_HIQ_PIPE / get_pipes_per_mec(dqm) + 1,
++					KFD_CIK_HIQ_PIPE % get_pipes_per_mec(dqm),
++					KFD_CIK_HIQ_QUEUE);
++				seq_reg_dump(m, dump, n_regs);
+ 
+-			kfree(dump);
++				kfree(dump);
++			}
+ 		}
+ 
+ 		for (pipe = 0; pipe < get_pipes_per_mec(dqm); pipe++) {
+-- 
+2.56.1.windows.1

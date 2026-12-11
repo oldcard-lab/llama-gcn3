@@ -1,0 +1,4 @@
+# Files are committed exactly as exported (repository bytes, LF). cmd.exe scripts
+# are checked out with CRLF; adding them back normalizes to the same LF blob.
+* -text
+*.cmd text eol=crlf

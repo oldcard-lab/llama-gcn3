@@ -1,0 +1,58 @@
+# series-tree 12c244e676cdfb8a1ea70147ffa45c8718de75e3
+# model-set qwen3-4b-q4km gemma3-1b-q4km llama31-8b-q4km
+# gpu AMD Radeon R5 M465 Series (RADV ICELAND)
+# check	metric	value	tolerance	unit	note
+# Seeded from the project's measurements; the note names the run or section. Rows without a
+# seeded number are skipped until a run fills them in with --update-baseline.
+# Known failures: add "known_fail<TAB><op/test name><TAB><reason>". A new failure
+# fails the gate; a listed one that now passes is reported as a note.
+#
+# Correctness
+model-correctness	ppl:qwen3-4b-q4km:unsplit	6.1088	0.005	ppl	updated from s18base-20261210
+model-correctness	ppl:gemma3-1b-q4km:unsplit	10.3877	0.005	ppl	updated from s18base-20261210
+model-correctness	kld:qwen3-4b-q4km	0.000573	0.01	kld	updated from s18base-20261210
+model-correctness	topp:qwen3-4b-q4km	98.745		pct	updated from s18base-20261210
+model-correctness	kld:gemma3-1b-q4km	0.003585	0.01	kld	updated from s18base-20261210
+model-correctness	topp:gemma3-1b-q4km	98.118		pct	updated from s18base-20261210
+#
+# Performance (t/s; tolerance 0.25 for the noisy 2-sequence batched point)
+performance	bench:qwen3-4b-q4km:tg128:unsplit	9.89	0.07	t/s	updated from s18base-20261210
+performance	bench:qwen3-4b-q4km:tg128:split	11.81	0.07	t/s	updated from s18base-20261210
+performance	bench:qwen3-4b-q4km:pp512:unsplit	59.08	0.07	t/s	updated from s18base-20261210
+performance	bench:qwen3-4b-q4km:pp512:split	54.29	0.15	t/s	updated from s18base-20261210
+performance	batched:qwen3-4b-q4km:stg:1:unsplit	10.23	0.07	t/s	updated from s18base-20261210
+performance	batched:qwen3-4b-q4km:stg:2:unsplit	15.21	0.25	t/s	updated from s18base-20261210
+performance	batched:qwen3-4b-q4km:stg:4:unsplit	16.12	0.07	t/s	updated from s18base-20261210
+performance	batched:qwen3-4b-q4km:stg:8:unsplit	14.68	0.07	t/s	updated from s18base-20261210
+performance	batched:qwen3-4b-q4km:stg:1:split	12.65	0.07	t/s	updated from s18base-20261210
+performance	batched:qwen3-4b-q4km:stg:2:split	10.22	0.25	t/s	updated from s18base-20261210
+performance	batched:qwen3-4b-q4km:stg:4:split	20.25	0.07	t/s	updated from s18base-20261210
+performance	batched:qwen3-4b-q4km:stg:8:split	17.36	0.07	t/s	updated from s18base-20261210
+performance	bench:llama31-8b-q4km:tg64:split	8.91	0.07	t/s	updated from s18base-20261210
+performance	bench:qwen3-8b-q4km:tg64:split	8.16	0.07	t/s	updated from s18base-20261210
+performance	bench:gemma3-1b-q4km:tg128:unsplit	23.04	0.07	t/s	updated from s18base-20261210
+performance	bench:gemma3-1b-q4km:pp512:unsplit	293.70	0.07	t/s	updated from s18base-20261210
+#
+# Server smoke (4 concurrent requests, Qwen3-4B -np 4)
+server-smoke	aggregate:qwen3-4b-q4km	14.42	0.10	t/s	updated from s18base-20261210
+model-correctness	nmse:qwen3-4b-q4km:unsplit	8.939e-03	1.0	nmse	updated from s18base-20261210
+model-correctness	nmse:qwen3-4b-q4km:split	4.271e-03	1.0	nmse	updated from s18base-20261210
+model-correctness	nmse:gemma3-1b-q4km:unsplit	4.457e-03	1.0	nmse	updated from s18base-20261210
+model-correctness	nmse:gemma3-1b-q4km:split	5.451e-03	1.0	nmse	updated from s18base-20261210
+model-correctness	ppl:llama31-8b-q4km:split	5.2001	0.005	ppl	updated from s18base-20261210
+performance	batched:gemma3-1b-q4km:stg:4:unsplit	54.40	0.07	t/s	updated from s18base-20261210
+performance	bench:gemma3-1b-q4km:pp512:split	209.05	0.07	t/s	updated from series16b-20261210
+performance	batched:llama31-8b-q4km:stg:8:split	10.70	0.07	t/s	updated from s18base-20261210
+performance	batched:gemma3-1b-q4km:stg:4:split	56.81	0.07	t/s	updated from s18base-20261210
+performance	batched:llama31-8b-q4km:stg:2:split	10.94	0.25	t/s	updated from s18base-20261210
+performance	batched:gemma3-1b-q4km:stg:1:unsplit	23.09	0.07	t/s	updated from s18base-20261210
+performance	bench:gemma3-1b-q4km:tg128:split	21.86	0.07	t/s	updated from s18base-20261210
+performance	batched:llama31-8b-q4km:stg:1:split	8.84	0.07	t/s	updated from s18base-20261210
+performance	batched:gemma3-1b-q4km:stg:2:split	38.96	0.25	t/s	updated from s18base-20261210
+performance	batched:gemma3-1b-q4km:stg:2:unsplit	38.82	0.25	t/s	updated from s18base-20261210
+performance	batched:gemma3-1b-q4km:stg:8:unsplit	62.95	0.07	t/s	updated from s18base-20261210
+performance	batched:gemma3-1b-q4km:stg:1:split	21.73	0.07	t/s	updated from s18base-20261210
+performance	batched:llama31-8b-q4km:stg:4:split	13.27	0.07	t/s	updated from s18base-20261210
+performance	batched:gemma3-1b-q4km:stg:8:split	60.67	0.07	t/s	updated from s18base-20261210
+performance	bench:llama31-8b-q4km:tg128:split	8.08	0.07	t/s	updated from s18base-20261210
+performance	bench:llama31-8b-q4km:pp512:split	30.86	0.07	t/s	updated from s18base-20261210

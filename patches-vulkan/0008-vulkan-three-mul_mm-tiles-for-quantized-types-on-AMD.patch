@@ -1,0 +1,129 @@
+From a54f60b8b9a09608d46f92d7122549cd1bb397ae Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 21:22:56 -0600
+Subject: [PATCH 08/17] vulkan: three mul_mm tiles for quantized types on AMD
+ GCN
+
+On GCN without matrix cores or integer dot product (Mesa), the quantized mul_mm paths had two tiles: 32x32
+for n <= 32 and 64x64 above. The 32x32 tile computes 32 columns whatever n is, so a batch of 9..16 tokens
+paid for up to 23 unused columns.
+
+Give those paths three tiles: a 32x16 tile (one wave64) for n <= 16, the 32x32 tile for 17..32 and the
+64x64 tile for n >= 33, in the large slot that is otherwise unused on this hardware. Float paths and every
+other device are unchanged. GGML_VK_GCN_MEDIUM_TILE=0 turns it off.
+
+Radeon 530 (gfx802), RADV: test-backend-ops MUL_MAT and MUL_MAT_ID pass with and without the change, and
+perplexity is identical at -ub 16, 32 and 512. Prompt processing is 30..43% faster at 9..16 tokens
+(gemma-3-1b, Qwen3-4B, LFM3-VL-2B) and unchanged from 17 to 512 tokens.
+
+Assisted-by: SubQ Savant 1.4 (code)
+Assisted-by: Codex gpt-6.2-astra (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 60 +++++++++++++++++++++++++++-
+ 1 file changed, 59 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index e0c55142..4a999830 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2364,6 +2364,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                                 device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
+     const uint32_t cm1_sg = cm1_use_wave32 ? 32 : device->subgroup_size;
+ 
++    // AMD GCN on Mesa (no matrix cores, no integer dot product): the quantized mul_mm paths get three tiles,
++    // 32x16 (s, n <= 16), 32x32 (m, n 17..32) and the GCN 64x64 tile (l, n >= 33), instead of 32x32 and 64x64.
++    // The 32x32 tile computes 32 columns for any n, so a 9..16-token batch paid for unused columns; measured on a
++    // Radeon 530: +30..43% prompt speed at 9..16 tokens, unchanged elsewhere. GGML_VK_GCN_MEDIUM_TILE=0 turns it
++    // off (read once per device; do not change it inside a running process).
++    // No integer dot product: the _int_k warptiles would keep 32x32 while the shared s_mmq_wg_denoms become
++    // 32x16. Same driver predicate as the GCN warptile override below, so tile, denominators and selector agree.
++    const char * gcn_medium_tile_env = getenv("GGML_VK_GCN_MEDIUM_TILE");
++    const bool gcn_medium_tile = !device->coopmat_support && !device->coopmat2 &&
++                                 !device->integer_dot_product &&
++                                 device->architecture == AMD_GCN &&
++                                 device->driver_id != vk::DriverId::eAmdProprietary &&
++                                 !(gcn_medium_tile_env != nullptr && strcmp(gcn_medium_tile_env, "0") == 0);
++
+     vk_pipeline wait_pipeline;
+     CompileTask claimed_task {};
+     bool has_claimed_task = false;
+@@ -2479,6 +2493,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         if ((device->architecture == AMD_GCN) && (device->driver_id != vk::DriverId::eAmdProprietary)) {
+             m_warptile_mmq = m_warptile_mmq_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
+             m_warptile_mmqid = m_warptile_mmqid_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
++            if (gcn_medium_tile) {
++                // GCN: three tiles for the quantized mul_mm paths (tc_mmq and the
++                // MUL_MAT_ID tc_mmqid of the non-coopmat path).
++                //   s: 32x16, one wave64 per work-group, WNITER = 1, B shared memory halved.
++                //   m: the generic 32x32 tile this device uses as "small" without the change.
++                //   l: the GCN medium tile that used to sit in the m slot.
++                const std::vector<uint32_t> gcn_medium    = m_warptile_mmq;
++                const std::vector<uint32_t> gcn_medium_id = m_warptile_mmqid;
++                const std::vector<uint32_t> gcn_small     = s_warptile_mmq;
++                const std::vector<uint32_t> gcn_small_id  = s_warptile_mmqid;
++                s_warptile_mmq = s_warptile_mmq_int = s_warptile_mmqid = s_warptile_mmqid_int =
++                    { 64, 32, 16, 32, 32, 16, 2, 2, 2, 1, 64 };
++                m_warptile_mmq   = m_warptile_mmq_int   = gcn_small;
++                m_warptile_mmqid = m_warptile_mmqid_int = gcn_small_id;
++                l_warptile_mmq   = l_warptile_mmq_int   = gcn_medium;
++                l_warptile_mmqid = l_warptile_mmqid_int = gcn_medium_id;
++            }
+         } else if (device->vendor_id == VK_VENDOR_ID_AMD && device->coopmat_support && ggml_vk_amd_large_tile_supported(device)) {
+             // This is intentionally using tx_m values, slight performance increase
+             l_warptile = { 256, 128, 128, 16, mm_warp_8, 64, 2, tm_m, tn_m, tk_m, mm_warp_8 };
+@@ -2492,6 +2523,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         l_mmq_wg_denoms = l_wg_denoms = {128, 128, 1 };
+         m_mmq_wg_denoms = m_wg_denoms = { 64,  64, 1 };
+         s_mmq_wg_denoms = s_wg_denoms = { 32,  32, 1 };
++        if (gcn_medium_tile) {
++            // GCN: must match the three quant warptiles set above (the dispatcher
++            // divides the m/n extent by these, ggml-vulkan-common.h:292-293).
++            // tc_mmqid shares these denominators on the non-coopmat path.
++            s_mmq_wg_denoms = { 32, 16, 1 };
++            m_mmq_wg_denoms = { 32, 32, 1 };
++            l_mmq_wg_denoms = { 64, 64, 1 };
++        }
+         l_align = 128;
+         m_align =  64;
+         s_align =  32;
+@@ -2515,6 +2554,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
+             ggml_type t = (ggml_type)i;
++            // GCN: the three quant tiles include the large slot, which the AMD
++            // init disabled for every type because GCN has no coopmat. Enable it
++            // only for the quantized types (tc_mm keeps its two float entries:
++            // F32/F16/BF16 are excluded). The shared-memory checks below can
++            // still turn it off again.
++            if (gcn_medium_tile && t != GGML_TYPE_F32 && t != GGML_TYPE_F16 && t != GGML_TYPE_BF16) {
++                device->mul_mat_l[i] = true;
++                device->mul_mat_id_l[i] = true;
++            }
+             // Disable medium and large matrix multiplication if not enough shared memory is available
+             // Check mmq warptiles as the largest configuration
+             // Throw an error if not enough for any matrix multiplication is available
+@@ -3485,9 +3533,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             return 0;
+         };
+     } else {
+-        device->matmul_tile_selector = [](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t /*shader_core_count*/,
++        device->matmul_tile_selector = [gcn_medium_tile](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t /*shader_core_count*/,
+                                           const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
+             if (configs.size() <= 1) return 0;
++            // GCN: the quantized lists start with the 32x16 tile (BN = 16); the float
++            // lists (tc_mm/tc_id) start with the 32x32 tile, so they keep the old path.
++            const bool quant_32x16 = configs[0].unaligned->wg_denoms[1] == 16;
++            if (gcn_medium_tile && quant_32x16) {
++                // m <= 32 rows keep the old behaviour's choice (the small tile).
++                if (m <= 32) return 0;
++                if (n <= 16) return 0;
++                if (n <= 32) return 1;
++                return (uint32_t)configs.size() - 1;
++            }
+             if (m <= 32 || n <= 32) return 0;
+             if (configs.size() == 2) return 1;
+             if (m <= 64 || n <= 64) return 1;
+-- 
+2.56.1.windows.1
+

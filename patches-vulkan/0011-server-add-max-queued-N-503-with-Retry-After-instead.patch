@@ -1,0 +1,355 @@
+From cd9e3d2074c26298b63cdcd1408d945398a31f22 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 09:21:44 -0600
+Subject: [PATCH 11/17] server: add --max-queued N (503 with Retry-After
+ instead of an unbounded wait)
+
+llama-server had no admission limit: completion tasks that find every slot busy wait in an unbounded queue, so an
+overloaded server lets requests time out at the client instead of refusing them early.
+
+Add --max-queued N (env LLAMA_ARG_MAX_QUEUED, default 0 = unlimited, today's behaviour). A request whose tasks all
+fit in the free slots is always admitted; otherwise it is answered with HTTP 503 and Retry-After: 1 when its waiting
+tasks would bring the queue above N. The check runs in handle_completions_impl before any SSE byte, before the tasks
+are posted and before a resumable stream session is installed (set_req is split into set_req_only and
+attach_spipe). The free-slot count is published by update_slots() as a relaxed atomic; the bound is soft.
+
+Radeon 530, Qwen3-4B, 4 slots, open-loop load: with --max-queued 1 the 2x level ends in 21 completed requests and
+6 fast 503s instead of 12 client timeouts, and 4x completes 26 requests (24 x 503, 4 timeouts) instead of 14
+(40 timeouts).
+
+Assisted-by: SubQ Savant 1.4 (code)
+Assisted-by: Codex gpt-6.2-astra (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ common/arg.cpp                             | 10 ++++
+ common/common.h                            |  1 +
+ tools/server/README.md                     |  1 +
+ tools/server/server-context.cpp            | 48 +++++++++++++++-
+ tools/server/server-context.h              |  4 ++
+ tools/server/server-queue.h                | 22 ++++++++
+ tools/server/server-stream.cpp             | 12 +++-
+ tools/server/server-stream.h               |  3 +
+ tools/server/tests/unit/test_max_queued.py | 64 ++++++++++++++++++++++
+ tools/server/tests/utils.py                |  3 +
+ 10 files changed, 166 insertions(+), 2 deletions(-)
+ create mode 100644 tools/server/tests/unit/test_max_queued.py
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 6bf9355f..f176520f 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2513,6 +2513,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+                 params.n_parallel = value;
+             }
+         ).set_env("LLAMA_ARG_N_PARALLEL").set_examples({LLAMA_EXAMPLE_SERVER}));
++        add_opt(common_arg(
++            {"--max-queued"}, "N",
++            string_format("soft limit on completion tasks waiting for a slot; beyond it a request gets HTTP 503 with Retry-After, 0 = unlimited (default: %d)", params.n_max_queued),
++            [](common_params & params, int value) {
++                if (value < 0) {
++                    throw std::invalid_argument("error: invalid value for max_queued\n");
++                }
++                params.n_max_queued = value;
++            }
++        ).set_env("LLAMA_ARG_MAX_QUEUED").set_examples({LLAMA_EXAMPLE_SERVER}));
+     } else {
+         add_opt(common_arg(
+             {"-np", "--parallel"}, "N",
+diff --git a/common/common.h b/common/common.h
+index 6043ab34..6cd753bb 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -474,6 +474,7 @@ struct common_params {
+     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
+     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
+     int32_t n_parallel            =     1; // number of parallel sequences to decode
++    int32_t n_max_queued          =     0; // max completion requests waiting in the server queue (0 = unlimited)
+     int32_t n_sequences           =     1; // number of sequences to decode
+     int32_t n_outputs_max         =     0; // max outputs in a batch (0 = n_batch)
+     int32_t n_outputs_max_per_seq =     1; // max outputs per sequence
+diff --git a/tools/server/README.md b/tools/server/README.md
+index 066ecb4d..ae29a6f3 100644
+--- a/tools/server/README.md
++++ b/tools/server/README.md
+@@ -176,6 +176,7 @@ For the full list of features, please refer to [server's changelog](https://gith
+ | `--spm-infill` | use Suffix/Prefix/Middle pattern for infill (instead of Prefix/Suffix/Middle) as some models prefer this. (default: disabled) |
+ | `--pooling {none,mean,cls,last,rank}` | pooling type for embeddings, use model default if unspecified<br/>(env: LLAMA_ARG_POOLING) |
+ | `-np, --parallel N` | number of server slots (default: -1, -1 = auto)<br/>(env: LLAMA_ARG_N_PARALLEL) |
++| `--max-queued N` | soft limit on completion tasks waiting for a slot, 0 = unlimited (default: 0). A request that fits in the free slots is always admitted; otherwise, if its waiting tasks would bring the queue above N, it is answered with HTTP 503 `server is busy, retry later` and `Retry-After: 1` instead of waiting. Concurrent requests can exceed N briefly.<br/>(env: LLAMA_ARG_MAX_QUEUED) |
+ | `-cb, --cont-batching, -nocb, --no-cont-batching` | whether to enable continuous batching (a.k.a dynamic batching) (default: enabled)<br/>(env: LLAMA_ARG_CONT_BATCHING) |
+ | `-mm, --mmproj FILE` | path to a multimodal projector file. see tools/mtmd/README.md<br/>note: if -hf is used, this argument can be omitted<br/>(env: LLAMA_ARG_MMPROJ) |
+ | `-mmu, --mmproj-url URL` | URL to a multimodal projector file. see tools/mtmd/README.md<br/>(env: LLAMA_ARG_MMPROJ_URL) |
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index a6059ab3..62d9feb5 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1072,6 +1072,12 @@ public:
+         metrics.reset_bucket();
+     }
+ 
++    // free slots as last published by update_slots() (a relaxed atomic: safe from HTTP threads, may be one loop
++    // iteration stale); used by admission control (--max-queued)
++    int32_t get_n_free_slots() const {
++        return std::max<int32_t>(0, (int32_t) slots.size() - n_processing_slots.load(std::memory_order_relaxed));
++    }
++
+ private:
+     // note: accessing these fields outside of this class is not thread-safe
+     // use server_context methods instead
+@@ -1106,6 +1112,10 @@ private:
+     // slots / clients
+     std::vector<server_slot> slots;
+ 
++    // number of slots currently processing a task, published by update_slots() for
++    // the HTTP threads (admission control), so they never read the slot state directly
++    std::atomic<int32_t> n_processing_slots{0};
++
+     int trace = 0;        // env: LLAMA_TRACE
+     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
+     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
+@@ -3556,6 +3566,17 @@ private:
+     }
+ 
+     void update_slots() {
++        {
++            // publish the busy slot count for the HTTP threads (see get_n_free_slots)
++            int32_t n_processing = 0;
++            for (const auto & slot : slots) {
++                if (slot.is_processing()) {
++                    n_processing++;
++                }
++            }
++            n_processing_slots.store(n_processing, std::memory_order_relaxed);
++        }
++
+ #ifdef DEBUG_TIMINGS
+         static int64_t t_prev = 0;
+         int64_t t_start = ggml_time_us();
+@@ -5237,6 +5258,10 @@ llama_context * server_context::get_llama_context() const {
+     return impl->ctx_tgt;
+ }
+ 
++int32_t server_context::get_n_free_slots() const {
++    return impl->get_n_free_slots();
++}
++
+ server_response_reader server_context::get_response_reader() {
+     return impl->get_response_reader();
+ }
+@@ -5350,7 +5375,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+     auto & rd = res->rd;
+     auto & params = this->params;
+ 
+-    res->set_req(&req); // will also set spipe if needed
++    // the stream pipe (X-Conversation-Id) is attached only after admission control below: attaching it installs or
++    // replaces the conversation's session, which a rejected request must not do
++    res->set_req_only(&req);
+ 
+     if (!ctx_server.has_cap_chat()) {
+         res->error(format_error_response("this server does not support chat/completions", ERROR_TYPE_NOT_SUPPORTED));
+@@ -5422,6 +5449,25 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             tasks.push_back(std::move(task));
+         }
+ 
++        // admission control, a soft bound: a request whose tasks all fit in the free slots is always admitted, even
++        // when others wait (they may be pinned to a busy slot). Otherwise its tasks that cannot start now join the
++        // waiting ones, and it is rejected if that leaves more than N waiting. Concurrent requests can pass the
++        // check together, so N can be exceeded briefly. Runs before any SSE byte, any post, any stream session.
++        if (params.n_max_queued > 0) {
++            int32_t n_post = 0;
++            for (const auto & task : tasks) {
++                n_post += 1 + (int32_t) task.child_tasks.size();
++            }
++            const int32_t n_free = ctx_server.get_n_free_slots();
++            const size_t  n_waiting = queue_tasks.waiting_size();
++            if (n_post > n_free && n_waiting + (size_t) (n_post - n_free) > (size_t) params.n_max_queued) {
++                res->headers["Retry-After"] = "1";
++                res->error(format_error_response("server is busy, retry later", ERROR_TYPE_UNAVAILABLE));
++                return res;
++            }
++        }
++
++        res->attach_spipe(); // admitted: now install the conversation's stream session, if any
+         rd.post_tasks(std::move(tasks), chat_session);
+     } catch (const std::exception & e) {
+         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+index 4b145cb8..66d8a3ac 100644
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -88,6 +88,10 @@ struct server_context {
+     // not thread-safe, should only be used from the main thread
+     server_context_meta get_meta() const;
+ 
++    // number of slots that are not processing a task, as last published by the main loop
++    // this is advisory: it may be one loop iteration stale, and must not be used for scheduling
++    int32_t get_n_free_slots() const;
++
+     // note: must be set before load_model() is called
+     void set_state_callback(server_state_callback_t callback);
+ };
+diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
+index f9d66be6..20b6ed17 100644
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -108,6 +108,28 @@ public:
+     // tasks declined by callback_new_task are put back in the queue once this returns
+     void yield_to_queue(std::function<void()> && work);
+ 
++    // number of completion requests waiting to be processed (queued or deferred)
++    // only completion-type tasks are counted: the same queue also carries internal
++    // tasks (CANCEL, CONTROL, METRICS, NEXT_RESPONSE, SLOT_* actions), which must not
++    // count against --max-queued
++    size_t waiting_size() {
++        std::unique_lock<std::mutex> lock(mutex_tasks);
++        auto is_completion = [](server_task_type type) {
++            return type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL;
++        };
++        size_t n = 0;
++        for (const auto & task : queue_tasks) {
++            n += is_completion(task.type) ? 1 : 0;
++        }
++        for (const auto & task : queue_tasks_deferred) {
++            n += is_completion(task.type) ? 1 : 0;
++        }
++        for (const auto & task : queue_tasks_unhandled) {
++            n += is_completion(task.type) ? 1 : 0;
++        }
++        return n;
++    }
++
+     // for metrics
+     size_t queue_tasks_deferred_size() {
+         std::unique_lock<std::mutex> lock(mutex_tasks);
+diff --git a/tools/server/server-stream.cpp b/tools/server/server-stream.cpp
+index f6b9b8a9..94a82a43 100644
+--- a/tools/server/server-stream.cpp
++++ b/tools/server/server-stream.cpp
+@@ -609,8 +609,18 @@ static stream_pipe_producer * server_stream_create_spipe(const std::map<std::str
+ //
+ 
+ void server_res_spipe::set_req(const server_http_req * req) {
++    set_req_only(req);
++    attach_spipe();
++}
++
++void server_res_spipe::set_req_only(const server_http_req * req) {
+     this->req = req;
+-    // optionally attach spipe to the response when X-Conversation-Id is present
++}
++
++void server_res_spipe::attach_spipe() {
++    GGML_ASSERT(req != nullptr);
++    // optionally attach spipe to the response when X-Conversation-Id is present. Creating it installs (or replaces)
++    // the conversation's session, so a caller that may still reject the request attaches it only once admitted.
+     spipe.reset(server_stream_create_spipe(req->headers));
+ }
+ 
+diff --git a/tools/server/server-stream.h b/tools/server/server-stream.h
+index 1e746128..e73ef41c 100644
+--- a/tools/server/server-stream.h
++++ b/tools/server/server-stream.h
+@@ -72,6 +72,9 @@ private:
+ 
+ public:
+     void set_req(const server_http_req * req);
++    // set_req() in two steps: record the request, then (once the request is admitted) attach the stream pipe
++    void set_req_only(const server_http_req * req);
++    void attach_spipe();
+     bool conn_alive();
+     bool should_stop();
+     void on_complete() override;
+diff --git a/tools/server/tests/unit/test_max_queued.py b/tools/server/tests/unit/test_max_queued.py
+new file mode 100644
+index 00000000..a86e7315
+--- /dev/null
++++ b/tools/server/tests/unit/test_max_queued.py
+@@ -0,0 +1,64 @@
++import threading
++import time
++
++import pytest
++
++from utils import *
++
++server: ServerProcess
++
++
++@pytest.fixture(autouse=True)
++def create_server():
++    global server
++    server = ServerPreset.tinyllama2()
++    server.n_slots = 1
++    # keep the first request generating for long enough to observe the queue
++    server.n_predict = 4096
++    server.max_queued = 1
++
++
++def test_max_queued_returns_503():
++    global server
++    server.start()
++
++    # one slow streaming request occupies the only slot
++    first_started = threading.Event()
++    first_errors: list[Exception] = []
++
++    def run_first():
++        try:
++            for _ in server.make_stream_request("POST", "/completion", data={
++                "prompt": "The meaning of life is",
++                "stream": True,
++                "n_predict": 4096,
++            }):
++                first_started.set()
++        except Exception as e:  # the server is stopped while this is still running
++            first_errors.append(e)
++
++    t_first = threading.Thread(target=run_first)
++    t_first.start()
++    assert first_started.wait(timeout=30), "the first request never produced a chunk"
++
++    # the second request is admitted (max_queued = 1) and waits in the queue
++    def run_second():
++        try:
++            server.make_request("POST", "/completion", data={"prompt": "Hello", "n_predict": 1})
++        except Exception:
++            pass  # the server is stopped before this can finish
++
++    t_second = threading.Thread(target=run_second)
++    t_second.start()
++    time.sleep(0.5)  # let the second request be posted before probing the limit
++
++    # the third request exceeds the limit and is rejected instead of waiting
++    res = server.make_request("POST", "/completion", data={"prompt": "Third", "n_predict": 1})
++    assert res.status_code == 503
++    assert res.headers.get("Retry-After") == "1"
++    assert "busy" in str(res.body)
++
++    # drain: stop the server, which also ends the long first request
++    server.stop()
++    t_first.join(timeout=10)
++    t_second.join(timeout=10)
+diff --git a/tools/server/tests/utils.py b/tools/server/tests/utils.py
+index 56c88b35..5f3f7c2c 100644
+--- a/tools/server/tests/utils.py
++++ b/tools/server/tests/utils.py
+@@ -82,6 +82,7 @@ class ServerProcess:
+     id_slot: int | None = None
+     cache_prompt: bool | None = None
+     n_slots: int | None = None
++    max_queued: int | None = None
+     ctk: str | None = None
+     ctv: str | None = None
+     ctkd: str | None = None
+@@ -238,6 +239,8 @@ class ServerProcess:
+             server_args.extend(["--ctx-size", self.n_ctx])
+         if self.n_slots:
+             server_args.extend(["--parallel", self.n_slots])
++        if self.max_queued is not None:
++            server_args.extend(["--max-queued", self.max_queued])
+         if self.ctk:
+             server_args.extend(["-ctk", self.ctk])
+         if self.ctv:
+-- 
+2.56.1.windows.1
+

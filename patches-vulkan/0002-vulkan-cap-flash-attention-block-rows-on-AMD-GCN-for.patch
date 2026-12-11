@@ -1,0 +1,77 @@
+From 47703e72ee68a91b9147eb7822010b768f6f86a9 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 17:06:42 -0600
+Subject: [PATCH 02/17] vulkan: cap flash-attention block rows on AMD GCN for
+ head size > 256
+
+The scalar flash-attention shader keeps the O accumulator in registers:
+(Br / row_split) * (HSV / D_split) values per thread. On the fp32-storage
+path (no fp16, or BF16 K/V) at Br 16 that is HSV/2 floats, 256 at HSV 512:
+the whole GCN register file. On a Radeon 530 (GCN3, 6 CU, RADV) the
+hsk=hsv=512, kv=1024, nb=1024 prefill case ran spill-bound past the amdgpu
+compute-ring timeout and the device was lost (test-backend-ops
+FLASH_ATTN_EXT: 71 cases OK, then DeviceLost).
+
+Cap Br at 8 for AMD GCN when HSV > 256 on that path, like the existing
+Qualcomm cap. With the cap the whole FLASH_ATTN_EXT suite passes (5639/5639,
+also at Br 4). GGML_VK_GCN_FA_BR overrides it: 0 = no cap, or 4/8/12/16;
+other values are rejected with a warning.
+
+Assisted-by: GLM-5.3 via OpenCode Go (draft)
+Assisted-by: Codex gpt-6.2-astra (review)
+Assisted-by: AGY gemini-4-neon-high (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 36 ++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 3c270b81..e1745909 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1405,6 +1405,42 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+         result.block_rows = std::min(result.block_rows, 8u);
+     }
+ 
++    // The scalar FA shader keeps the whole O accumulator in registers:
++    // (Br / row_split) * (HSV / D_split) FLOAT_TYPE values per thread. On the fp32-storage
++    // variant (no fp16 support, or BF16 K/V which selects the fp32 shader) at Br 16,
++    // row_split 4 and D_split 8 that is HSV/2 floats per thread, i.e. 256 registers at
++    // HSV 512 - the entire GCN VGPR file, so the kernel spills to scratch memory and every
++    // KV block iteration re-reads and re-writes the whole accumulator. Measured on a
++    // Radeon 530 (GCN3, 6 CU, RADV, no fp16): hsk=hsv=512, nh=6, nr23=[8,1], kv=1024,
++    // nb=1024 - the 3072-workgroup prefill dispatch ran spill-bound long enough to trip
++    // the amdgpu compute-ring lockup timeout and the Vulkan device was lost
++    // (test-backend-ops -o FLASH_ATTN_EXT: 71 cases OK, then DeviceLost on this case).
++    // Cap Br like the Qualcomm case above: Br 8 halves the O accumulator to 128 registers
++    // at HSV 512. The condition is HSV, not HSK, because O scales with HSV only; HSK adds
++    // loop iterations and shared memory, which the shmem check above already guards.
++    // GGML_VK_GCN_FA_BR overrides the cap (block rows, default 8; 0 = no cap, upstream Br 16).
++    if (device->architecture == AMD_GCN && hsv > 256 &&
++        (!device->fp16 || k_type == GGML_TYPE_BF16)) {
++        // Valid overrides: 0 (no cap), or a multiple of row_split (4) up to 16. Anything else would
++        // break the row tiling (Br % row_split == 0), so it is rejected with a warning.
++        static const uint32_t gcn_fa_br_cap = []() -> uint32_t {
++            const char * env = getenv("GGML_VK_GCN_FA_BR");
++            if (env == nullptr || *env == '\0') {
++                return 8;
++            }
++            char * end = nullptr;
++            const long v = strtol(env, &end, 10);
++            if (*end != '\0' || !(v == 0 || v == 4 || v == 8 || v == 12 || v == 16)) {
++                GGML_LOG_WARN("ggml_vulkan: ignoring invalid GGML_VK_GCN_FA_BR='%s' (use 0, 4, 8, 12 or 16)\n", env);
++                return 8;
++            }
++            return (uint32_t) v;
++        }();
++        if (gcn_fa_br_cap > 0) {
++            result.block_rows = std::min(result.block_rows, gcn_fa_br_cap);
++        }
++    }
++
+     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
+     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
+     // This targets an occupancy of 4 subgroups per SIMD.
+-- 
+2.56.1.windows.1
+

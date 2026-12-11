@@ -1,0 +1,223 @@
+From 3340ce206c2189d601c5271037344023ebe6405a Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:02:25 -0600
+Subject: [PATCH] opencl: spin-wait during single-token decode on AMD; flush
+ default off
+
+On the Radeon 530 laptop (AMD-APP 3240.6, Windows) a thread asleep in a blocking OpenCL wait lets the
+host CPU idle deeply while the GPU works, and waking cost ~14 ms per decode token. The backend now
+polls the event of its own wait (synchronize's barrier, get_tensor's read) instead of sleeping:
+
+- only after a graph of one token (decode); spinning on prompt batches slowed prompt processing by
+  31-49%. The token count is the widest matmul activation (src1->ne[1], ne[2] for MUL_MAT_ID); a
+  graph with no matmul does not spin.
+- only during the first 20 s of continuous decode, re-armed after a 2 s gap: the busy core heats the
+  shared cooler, and past ~25 s the GPU throttled sooner and decode ran ~6% slower.
+- at most 2 s per wait, then a blocking wait, so a lost device cannot pin a core.
+
+The decode spin flushes before each wait, and with PCIe ASPM off flushing every 4 launches (0016)
+became the slowest setting, so the flush default is now off; GGML_OPENCL_FLUSH_EVERY=4 restores it
+(it was the best setting with ASPM on; not re-measured on battery).
+
+Measured (ASPM off, 2 interleaved rounds): gemma-3-1b decode 66-67 -> 50.0 ms per token,
+Qwen3-4B first 128 tokens 178 -> 151 ms, Qwen3-4B 512 tokens 180-181 -> 180 ms (level), prompt
+processing unchanged, generated text identical.
+
+Settings: GGML_OPENCL_SPIN_WAIT (0/1, default 1 on AMD), _POLL_US, _MAX_MS, _MAX_TOKENS,
+_STREAK_MS, _REARM_MS.
+
+Assisted-by: Amazon Ergo-1.0 (review)
+Assisted-by: MAI-Code-2-Flash via GitHub Copilot (review)
+Assisted-by: Grok 4.7 (review)
+Assisted-by: Kimi K3.1 Pro (review)
+Assisted-by: Muse Wonder (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 135 ++++++++++++++++++++++++++-
+ 1 file changed, 130 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index d6f9f96..a875e06 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -51,6 +51,10 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
+ #include <set>
+ #include <tuple>
+ #include <unordered_set>
++#include <chrono>
++#if defined(_M_X64) || defined(__x86_64__)
++#include <immintrin.h>
++#endif
+ 
+ #undef MIN
+ #undef MAX
+@@ -1373,11 +1377,14 @@ struct ggml_backend_opencl_context {
+ #endif
+         // Hand queued work to the device every N launches. AMD's runtime (AMD-APP/PAL on
+         // Windows, measured on a GCN3 Radeon 530) otherwise holds launches back and the GPU idles
+-        // with work already enqueued; flushing every 4 launches lifted decode ~25-35% (every launch costs more on long kernels). Default: 4 on AMD,
+-        // off elsewhere; GGML_OPENCL_FLUSH_EVERY=N overrides (0 disables).
+-        const int flush_every = [this] {
++        // with work already enqueued; with PCIe ASPM on, flushing every 4 launches lifted decode
++        // ~25-35%. With ASPM off and the decode spin-wait below (which flushes before each wait),
++        // flushing every 4 launches became the slowest setting (gemma decode 54.8 vs 50.0 ms per token
++        // with none), so the default is now off. GGML_OPENCL_FLUSH_EVERY=N flushes every N
++        // launches (4 was the best setting with ASPM on).
++        const int flush_every = [] {
+             static const char * s = getenv("GGML_OPENCL_FLUSH_EVERY");
+-            return s ? atoi(s) : (gpu_family == GPU_FAMILY::AMD ? 4 : 0);
++            return s ? atoi(s) : 0;
+         }();
+         if (flush_every > 0 && ++launches_since_flush >= flush_every) {
+             launches_since_flush = 0;
+@@ -1386,6 +1393,100 @@ struct ggml_backend_opencl_context {
+     }
+     int launches_since_flush = 0;
+ 
++    // Spin-wait instead of sleeping in a blocking wait (AMD). On AMD's Windows runtime (measured on
++    // a GCN3 Radeon 530 laptop) a thread asleep in a blocking wait lets the host CPU drop into a deep
++    // idle state while the GPU works, and waking cost ~14 ms per decode token. Polling the wait's own
++    // event keeps this thread's core awake. Only single-token decode spins: spinning on prompt
++    // batches slowed prompt processing by 31-49%. And only for the first 20 s of continuous decode:
++    // the busy core heats a shared laptop cooler, and past ~25 s the GPU throttled sooner and decode
++    // ran ~6% slower than without spinning.
++    //   GGML_OPENCL_SPIN_WAIT        0 off, 1 on (default on for AMD, off elsewhere)
++    //   GGML_OPENCL_SPIN_POLL_US     CPU-pause time between status queries (default 50)
++    //   GGML_OPENCL_SPIN_MAX_MS      spin budget per wait, then a blocking wait (default 2000, so a
++    //                                lost device does not pin a core; 0 = none)
++    //   GGML_OPENCL_SPIN_MAX_TOKENS  spin after graphs of at most this many tokens (default 1; -1 = any)
++    //   GGML_OPENCL_SPIN_STREAK_MS   spin only in the first N ms of a run of eligible graphs
++    //                                (default 20000; 0 = no limit)
++    //   GGML_OPENCL_SPIN_REARM_MS    a gap longer than this between eligible graphs starts a new run
++    //                                (default 2000)
++    int spin_mode = -1, spin_poll_us = 0, spin_max_ms = 0, spin_max_tokens = 1, spin_streak_ms = 0, spin_rearm_ms = 0;
++    bool spin_eligible = false;  // the last graph may spin (none yet: no)
++    std::chrono::steady_clock::time_point spin_streak_start{}, spin_last_eligible{};
++    static int spin_env(const char * name, int def, int lo, int hi) {
++        const char * s = getenv(name);
++        if (!s) {
++            return def;
++        }
++        const int v = atoi(s);
++        return v < lo ? lo : (v > hi ? hi : v);
++    }
++    void spin_config() {
++        if (spin_mode >= 0) {
++            return;
++        }
++        spin_mode       = spin_env("GGML_OPENCL_SPIN_WAIT", gpu_family == GPU_FAMILY::AMD ? 1 : 0, 0, 1);
++        spin_poll_us    = spin_env("GGML_OPENCL_SPIN_POLL_US", 50, 0, 100000);
++        spin_max_ms     = spin_env("GGML_OPENCL_SPIN_MAX_MS", 2000, 0, INT_MAX);
++        spin_max_tokens = spin_env("GGML_OPENCL_SPIN_MAX_TOKENS", 1, -1, INT_MAX);
++        spin_streak_ms  = spin_env("GGML_OPENCL_SPIN_STREAK_MS", 20000, 0, INT_MAX);
++        spin_rearm_ms   = spin_env("GGML_OPENCL_SPIN_REARM_MS", 2000, 0, INT_MAX);
++    }
++    // Called by graph_compute with the graph's token count (0 = no matrix multiply: unknown, no spin).
++    void spin_note_graph(int64_t tokens) {
++        spin_config();
++        spin_eligible = spin_mode != 0 && (spin_max_tokens < 0 || (tokens > 0 && tokens <= spin_max_tokens));
++        if (!spin_eligible) {
++            return;
++        }
++        const auto now = std::chrono::steady_clock::now();
++        if (spin_last_eligible == std::chrono::steady_clock::time_point{} ||
++            now - spin_last_eligible > std::chrono::milliseconds(spin_rearm_ms)) {
++            spin_streak_start = now;
++        }
++        spin_last_eligible = now;
++    }
++    // Whether the current wait spins: not after a batch or unknown graph, nor past the streak limit.
++    bool spin_now() {
++        spin_config();
++        if (!spin_eligible) {
++            return false;
++        }
++        return spin_streak_ms == 0 ||
++               std::chrono::steady_clock::now() - spin_streak_start <= std::chrono::milliseconds(spin_streak_ms);
++    }
++    // Poll evt until it completes; the event's commands must already be flushed.
++    void spin_poll(cl_event evt) {
++        using clk = std::chrono::steady_clock;
++        const auto t0 = clk::now();
++        for (;;) {
++            cl_int status = CL_QUEUED;
++            CL_CHECK(clGetEventInfo(evt, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(status), &status, nullptr));
++            if (status <= CL_COMPLETE) {
++                return;  // CL_COMPLETE, or an error the caller's wait reports
++            }
++            const auto now = clk::now();
++            if (spin_max_ms > 0 && now - t0 > std::chrono::milliseconds(spin_max_ms)) {
++                return;  // over budget: the caller's blocking wait takes over
++            }
++            const auto until = now + std::chrono::microseconds(spin_poll_us);
++            do {
++#if defined(_M_X64) || defined(__x86_64__)
++                _mm_pause();
++#endif
++            } while (clk::now() < until);
++        }
++    }
++    // Wait for evt: flush and poll when spinning, then the blocking wait (immediate once complete;
++    // it also reports a failed event).
++    void wait_event(cl_event evt) {
++        if (spin_now()) {
++            CL_CHECK(clFlush(queue));
++            launches_since_flush = 0;
++            spin_poll(evt);
++        }
++        CL_CHECK(clWaitForEvents(1, &evt));
++    }
++
+     const void * get_adreno_bin_kernel(const std::string &kernel_name, size_t *bin_size) const {
+         if (!get_adreno_bin_kernel_func) {
+             return nullptr;
+@@ -10418,7 +10519,7 @@ static void ggml_backend_opencl_synchronize(ggml_backend_t backend) {
+ 
+     cl_event evt;
+     CL_CHECK(clEnqueueBarrierWithWaitList(backend_ctx->queue, 0, nullptr, &evt));
+-    CL_CHECK(clWaitForEvents(1, &evt));
++    backend_ctx->wait_event(evt);
+     CL_CHECK(clReleaseEvent(evt));
+ }
+ 
+@@ -11257,6 +11358,20 @@ static void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_t
+ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+ 
++    // Token count of this graph, for the spin-wait gate: the widest activation operand of any
++    // matrix multiply (src1->ne[1] is the token dimension for weight, KQ and KQV products).
++    {
++        int64_t tokens = 0;
++        for (int i = 0; i < cgraph->n_nodes; i++) {
++            const ggml_tensor * node = cgraph->nodes[i];
++            if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[1]) {
++                const int64_t n = node->op == GGML_OP_MUL_MAT_ID ? node->src[1]->ne[2] : node->src[1]->ne[1];
++                tokens = std::max(tokens, n);
++            }
++        }
++        backend_ctx->spin_note_graph(tokens);
++    }
++
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         ggml_tensor * node = cgraph->nodes[i];
+ 
+@@ -17723,6 +17838,16 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+ 
+     ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) tensor->extra;
+ 
++    if (backend_ctx->spin_now()) {
++        cl_event evt;
++        CL_CHECK(clEnqueueReadBuffer(
++            queue, extra->data_device, CL_FALSE, extra->offset + tensor->view_offs + offset,
++            size, data, 0, NULL, &evt));
++        backend_ctx->wait_event(evt);
++        CL_CHECK(clReleaseEvent(evt));
++        return;
++    }
++
+     CL_CHECK(clEnqueueReadBuffer(
+         queue, extra->data_device, CL_TRUE, extra->offset + tensor->view_offs + offset,
+         size, data, 0, NULL, NULL));
+-- 
+2.56.1.windows.1
+

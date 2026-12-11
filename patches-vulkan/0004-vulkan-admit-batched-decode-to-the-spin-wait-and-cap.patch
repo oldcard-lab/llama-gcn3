@@ -1,0 +1,137 @@
+From 31801684aca92255d940835671ff5763d371ea2f Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 14:17:52 -0600
+Subject: [PATCH 04/17] vulkan: admit batched decode to the spin wait and cap
+ the sleep-poll
+
+The decode wait policy (spin, then sleep-poll) applied only to graphs whose widest mat-mul has one
+token. Batched decode and speculative verification have 2-16 tokens and fell back to the blocking
+fence wait, whose CPU wake-up latency costs about 70 ms per step on a Radeon 530 laptop under RADV.
+GGML_VK_SPIN_MAX_TOKENS (default 16) sets the limit. Measured aggregate decode at 1/2/4/8 sequences:
+gemma-3-1b 23.0/19.0/25.7/37.0 -> 22.8/38.4/54.1/61.8 t/s, Qwen3-4B 10.3/8.0/10.3/10.9 ->
+10.3/14.3/14.1/13.6 t/s; single-sequence decode unchanged.
+
+The sleep-poll now falls back to the blocking wait after GGML_VK_SLEEP_POLL_MAX_MS (default 60 s),
+so a fence that never signals cannot wake the CPU every 50 us forever.
+
+Assisted-by: SubQ Savant 1.4 (code)
+Assisted-by: Codex gpt-6.2-astra (review)
+Assisted-by: AGY gemini-4-neon-high (review)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h |  6 ++--
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp     | 37 +++++++++++++++++-------
+ 2 files changed, 30 insertions(+), 13 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 3dbe497b..f23a71a6 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -741,16 +741,18 @@ struct vk_device_struct {
+     uint32_t partials_binding_alignment;
+     uint32_t max_nodes_per_submit;
+ 
+-    // Spin-wait on fences instead of a blocking wait after single-token graphs.
++    // Spin-wait on fences instead of a blocking wait after small (decode-sized) graphs.
+     // Set by GGML_VK_SPIN_WAIT, GGML_VK_SPIN_MAX_US, GGML_VK_SPIN_STREAK_MS,
+-    // GGML_VK_SPIN_REARM_MS. Immutable after device initialization: the
++    // GGML_VK_SPIN_REARM_MS, GGML_VK_SPIN_MAX_TOKENS, GGML_VK_SLEEP_POLL_MAX_MS. Immutable after device initialization: the
+     // per-graph eligibility and streak state lives on ggml_backend_vk_context,
+     // so one context cannot change another context's wait policy.
+     bool spin_wait {};
+     uint32_t spin_max_us {2000000};
+     uint32_t spin_streak_ms {20000};
+     uint32_t spin_rearm_ms {2000};
++    uint32_t spin_max_tokens {16};
+     uint32_t spin_sleep_us {50};
++    uint32_t sleep_poll_max_ms {60000};
+ 
+     bool shader_64b_indexing;
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 6b61e964..b2806e34 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -419,7 +419,8 @@ static bool ggml_vk_poll_fence(vk_device& device, vk::Fence fence, std::chrono::
+ // blocking wait's wake-up latency halves decode on this GPU, while a sleep between polls lets
+ // the core idle (measured on a Radeon 530 laptop, tg1024 Qwen3-4B: busy spin 8.8 t/s at a
+ // 90 C CPU package, blocking wait 4.9 t/s at 80 C).
+-static void ggml_vk_sleep_poll_fence(vk_device& device, vk::Fence fence, uint32_t sleep_us, const char * what) {
++static void ggml_vk_sleep_poll_fence(vk_device& device, vk::Fence fence, uint32_t sleep_us, uint32_t max_ms, const char * what) {
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_ms);
+     for (;;) {
+         vk::Result result;
+         try {
+@@ -436,15 +437,24 @@ static void ggml_vk_sleep_poll_fence(vk_device& device, vk::Fence fence, uint32_
+             GGML_LOG_ERROR("ggml_vulkan: error %s from getFenceStatus(%s) at %s:%d\n", to_string(result).c_str(), what, __FILE__, __LINE__);
+             throw vk::SystemError(vk::make_error_code(result), "ggml_vulkan: getFenceStatus");
+         }
++        // A fence that never signals must not wake the CPU forever: after max_ms of
++        // sleep-polling, fall back to the blocking wait the caller would otherwise use.
++        if (std::chrono::steady_clock::now() >= deadline) {
++            GGML_LOG_WARN("ggml_vulkan: %s not signalled after %u ms of sleep-polling, falling back to a blocking wait\n", what, max_ms);
++            VK_CHECK(device->device.waitForFences({ fence }, true, UINT64_MAX), "waitForFences", device);
++            return;
++        }
+         std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+     }
+ }
+ 
+ // Called by graph_compute with the graph's token count (0 = no matrix multiply: no spin).
++// Graphs of up to spin_max_tokens tokens (decode, batched decode, speculative verification)
++// are eligible; prompt batches are not.
+ // The gap that re-arms a streak is measured from the previous eligible graph's completion,
+ // so a slow token cannot renew the streak while the GPU stays busy.
+ static void ggml_vk_spin_note_graph(ggml_backend_vk_context * ctx, int64_t tokens) {
+-    ctx->spin_eligible = ctx->device->spin_wait && tokens > 0 && tokens <= 1;
++    ctx->spin_eligible = ctx->device->spin_wait && tokens > 0 && tokens <= (int64_t) ctx->device->spin_max_tokens;
+     if (!ctx->spin_eligible) {
+         return;
+     }
+@@ -511,7 +521,7 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+             return;
+         }
+         if (sleep_poll) {
+-            ggml_vk_sleep_poll_fence(ctx->device, fence, ctx->device->spin_sleep_us, what);
++            ggml_vk_sleep_poll_fence(ctx->device, fence, ctx->device->spin_sleep_us, ctx->device->sleep_poll_max_ms, what);
+             return;
+         }
+         VK_CHECK(ctx->device->device.waitForFences({ fence }, true, UINT64_MAX), "waitForFences", ctx->device);
+@@ -4735,21 +4745,26 @@ vk_device ggml_vk_get_device(size_t idx) {
+ 
+         // Poll fences instead of sleeping in a blocking wait. Past the time cap or the
+         // streak, sleep-poll (or block, with GGML_VK_SPIN_SLEEP_US=0).
+-        // Default on for AMD GCN only (measured on a GCN3 Radeon 530 under RADV: decode 2x faster).
+-        device->spin_wait      = ggml_vk_env_int("GGML_VK_SPIN_WAIT", device->architecture == AMD_GCN ? 1 : 0, 0, 1) != 0;
+-        device->spin_max_us    = (uint32_t) ggml_vk_env_int("GGML_VK_SPIN_MAX_US", 2000000, 0, 60000000);
+-        device->spin_streak_ms = (uint32_t) ggml_vk_env_int("GGML_VK_SPIN_STREAK_MS", 20000, 0, 3600000);
+-        device->spin_rearm_ms  = (uint32_t) ggml_vk_env_int("GGML_VK_SPIN_REARM_MS", 2000, 1, 3600000);
++        // Default on for AMD GCN only (measured on a GCN3 Radeon 530 under RADV: decode 2x faster;
++        // admitting up to 16 tokens raised aggregate decode at 1/2/4/8 sequences from
++        // 23.0/19.0/25.7/37.0 to 22.8/38.4/54.1/61.8 t/s on gemma-3-1b).
++        device->spin_wait       = ggml_vk_env_int("GGML_VK_SPIN_WAIT", device->architecture == AMD_GCN ? 1 : 0, 0, 1) != 0;
++        device->spin_max_us     = (uint32_t) ggml_vk_env_int("GGML_VK_SPIN_MAX_US", 2000000, 0, 60000000);
++        device->spin_streak_ms  = (uint32_t) ggml_vk_env_int("GGML_VK_SPIN_STREAK_MS", 20000, 0, 3600000);
++        device->spin_rearm_ms   = (uint32_t) ggml_vk_env_int("GGML_VK_SPIN_REARM_MS", 2000, 1, 3600000);
++        device->spin_max_tokens = (uint32_t) ggml_vk_env_int("GGML_VK_SPIN_MAX_TOKENS", 16, 1, 4096);
+         // After the streak or the per-wait cap: poll with this sleep between checks (0 = blocking wait).
+-        device->spin_sleep_us  = (uint32_t) ggml_vk_env_int("GGML_VK_SPIN_SLEEP_US",
++        device->spin_sleep_us   = (uint32_t) ggml_vk_env_int("GGML_VK_SPIN_SLEEP_US",
+ #ifdef _WIN32
+                                                                  0,
+ #else
+                                                                  50,
+ #endif
+                                                                  0, 100000);
+-        GGML_LOG_INFO("ggml_vulkan: decode spin-wait %s (max %u us per wait, streak %u ms, re-arm %u ms, then sleep-poll %u us)\n",
+-                      device->spin_wait ? "on" : "off", device->spin_max_us,
++        // Cap on total sleep-polling in one call before falling back to a blocking wait.
++        device->sleep_poll_max_ms = (uint32_t) ggml_vk_env_int("GGML_VK_SLEEP_POLL_MAX_MS", 60000, 1, 3600000);
++        GGML_LOG_INFO("ggml_vulkan: decode spin-wait %s (max %u us per wait, max %u tokens, streak %u ms, re-arm %u ms, then sleep-poll %u us)\n",
++                      device->spin_wait ? "on" : "off", device->spin_max_us, device->spin_max_tokens,
+                       device->spin_streak_ms, device->spin_rearm_ms, device->spin_sleep_us);
+ 
+         const bool force_disable_f16 = getenv("GGML_VK_DISABLE_F16") != nullptr;
+-- 
+2.56.1.windows.1
+

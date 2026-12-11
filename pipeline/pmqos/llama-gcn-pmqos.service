@@ -1,0 +1,17 @@
+# Optional system service: hold a 10 us CPU wake-up latency limit (PM QoS) so blocking GPU waits do not pay a
+# deep C-state wake-up. Opt-in; it raises idle power a little while it runs.
+#
+#   sudo install -m 0755 pmqos-hold.py /usr/local/libexec/llama-gcn-pmqos-hold
+#   sudo install -m 0644 llama-gcn-pmqos.service /etc/systemd/system/
+#   sudo systemctl enable --now llama-gcn-pmqos.service      # or start/stop it around serving
+#
+# With it running, the spin-wait is not needed: start the server with GGML_VK_SPIN_WAIT=0.
+[Unit]
+Description=Hold a 10 us CPU wake-up latency limit for llama.cpp GPU serving
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/libexec/llama-gcn-pmqos-hold 10
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

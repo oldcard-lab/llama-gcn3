@@ -1,0 +1,1879 @@
+From 22b205523841bc44cd937ab59f5aa723655dd9a2 Mon Sep 17 00:00:00 2001
+From: benaiahehud <91637810+benaiahehud@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 16:26:50 -0600
+Subject: [PATCH 05/17] llama: split large weights across the Vulkan GPU and
+ the CPU (LLAMA_WEIGHT_SPLIT)
+
+LLAMA_WEIGHT_SPLIT=F (0 < F < 1) splits each matching 2D weight (default pattern: attention q/k/v/output and
+FFN up/gate/down) so fraction F stays on the GPU and the rest is computed by the CPU at the same time, from
+host memory. Small discrete GPUs with a narrow PCIe link get a second memory bus: the CPU's.
+
+- Attention weights are split by output rows; the halves are joined on the GPU (one join per group of
+  weights that share an input).
+- FFN layers with a gated activation (llama, qwen2/3, gemma2/3, mistral3, phi3) are split tensor-parallel:
+  up/gate by rows, the activation applied locally on each device, down split by input columns at a
+  quantization-block boundary, and the two partial outputs added on the GPU: one host->GPU copy of n_embd
+  floats per layer. LLAMA_WEIGHT_SPLIT_FFN_TP=0 uses the row split for the FFN too.
+- Guards: one local non-integrated Vulkan device only; MoE routers and expert stacks are never split; every
+  split op is probed with supports_op at load and each GPU join is checked again when the graph is built;
+  inference only (optimizer init refused); --fit and llama-imatrix refuse an active split with an error;
+  layers with biases, scales, custom activations, or archs/types that need a special accumulator precision
+  keep the row split or no split.
+- Vulkan wait policy: while a model with an accepted split is loaded (a process-wide count kept by the
+  backend), graphs without a matrix multiply are neutral for the spin-wait, prompt waits block, and
+  timeline-event waits sleep-poll. Without a split, decode eligibility and the spin/sleep-poll waits are
+  those of 0001-0004. Two differences apply either way: one wait's almost-ready and final fences share a
+  single sleep-poll deadline, and an async host upload recorded on the compute queue registers its
+  destination for a transfer-write -> shader-read barrier.
+
+Measured on a Radeon 530 (4 GB, PCIe 3.0 x4) + i7-8550U, Mesa 26.0.3 RADV, F = 0.55, tg t/s:
+Qwen3-4B Q4_K_M 9.9 -> 11.6; Llama-3.1-8B Q4_K_M (does not fit) 6.2 at -ngl 20 -> 8.9; Qwen3-8B 5.9 -> 8.5;
+batched decode at 4 sequences 16.0 -> 20.5. KL divergence vs unsplit logits: Qwen3-4B 0.00057, gemma-3-1b
+0.0036 (same top token 98.7% / 98.1%). With the split unset, speed equals the build without this patch.
+
+Assisted-by: SubQ Savant 1.4 (code)
+Assisted-by: Codex gpt-6.2-astra (review)
+Assisted-by: AGY gemini-4-neon-high (review, tensor-parallel FFN idea)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ common/common.cpp                        |  16 +-
+ common/fit.cpp                           |  29 +
+ common/fit.h                             |   1 +
+ ggml/include/ggml.h                      |   1 +
+ ggml/src/ggml-backend.cpp                |   6 +-
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h |   3 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp     | 131 ++++-
+ src/llama-context.cpp                    |   4 +
+ src/llama-ext.h                          |  10 +
+ src/llama-graph.cpp                      | 316 ++++++++++-
+ src/llama-graph.h                        |  13 +
+ src/llama-model-loader.cpp               |  11 +-
+ src/llama-model-loader.h                 |   3 +-
+ src/llama-model.cpp                      | 691 ++++++++++++++++++++++-
+ src/llama-model.h                        |  39 ++
+ src/models/deepseek41.cpp                |   2 +-
+ tools/imatrix/imatrix.cpp                |  11 +
+ tools/llama-bench/llama-bench.cpp        |   6 +-
+ 18 files changed, 1254 insertions(+), 39 deletions(-)
+
+diff --git a/common/common.cpp b/common/common.cpp
+index 657dcdbf..72a96c09 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1264,13 +1264,18 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+     };
+ 
+-    common_fit_params(params.model.get_paths(), &mparams, &cparams,
++    const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
+         params.tensor_split,
+         params.tensor_buft_overrides.data(),
+         params.fit_params_target.data(),
+         params.fit_params_min_ctx,
+         has_draft || spec_mtp ? &extra : nullptr,
+         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
++
++    // the split moves weights to the GPU where --fit cannot see them: stop the load
++    if (status == COMMON_PARAMS_FIT_STATUS_WEIGHT_SPLIT) {
++        throw std::runtime_error("LLAMA_WEIGHT_SPLIT is active and --fit cannot plan the split GPU weights: run with --fit off, or unset LLAMA_WEIGHT_SPLIT");
++    }
+ }
+ 
+ common_init_result::common_init_result(common_params & params, bool model_only) :
+@@ -1278,7 +1283,14 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+     auto mparams = common_model_params_to_llama(params);
+     auto cparams = common_context_params_to_llama(params);
+ 
+-    common_fit_apply(params, mparams, cparams);
++    // a --fit refusal (e.g. an active LLAMA_WEIGHT_SPLIT) is a startup error, not a crash:
++    // report it and leave the result empty so the caller exits cleanly
++    try {
++        common_fit_apply(params, mparams, cparams);
++    } catch (const std::runtime_error & e) {
++        COM_ERR("%s\n", e.what());
++        return;
++    }
+ 
+     llama_model * model = common_model_load(params.model.get_paths(), mparams);
+     if (model == NULL) {
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 7ab89cc0..a3a4fc93 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -9,6 +9,8 @@
+ 
+ #include <array>
+ #include <cassert>
++#include <cstdlib>
++#include <regex>
+ #include <stdexcept>
+ #include <cinttypes>
+ #include <set>
+@@ -29,6 +31,11 @@ class common_params_fit_exception : public std::runtime_error {
+     using std::runtime_error::runtime_error;
+ };
+ 
++// LLAMA_WEIGHT_SPLIT is active: this is a startup error, not a soft fit failure
++class common_params_fit_weight_split : public std::runtime_error {
++    using std::runtime_error::runtime_error;
++};
++
+ // RAII: send llama logs below min_level to the debug log
+ struct common_fit_log_scope {
+     common_fit_log_scope(ggml_log_level min_level) : min_level(min_level) {
+@@ -347,6 +354,25 @@ static void common_params_fit_impl(
+ 
+     // step 1: get data for default parameters and check whether any changes are necessary in the first place
+ 
++    // LLAMA_WEIGHT_SPLIT moves part of each matching weight to the GPU after the no_alloc dry
++    // run returns, so --fit cannot see those GPU prefixes and would overcommit the device.
++    // Refuse before the dry run when the loader would accept the split: a valid fraction and a
++    // valid (or unset) pattern.
++    if (llama_weight_split_requested()) {
++        const char * pattern = getenv("LLAMA_WEIGHT_SPLIT_PATTERN");
++        bool pattern_valid = true;
++        if (pattern != nullptr && *pattern != '\0') {
++            try {
++                std::regex(pattern);
++            } catch (const std::regex_error &) {
++                pattern_valid = false;
++            }
++        }
++        if (pattern_valid) {
++            throw common_params_fit_weight_split("LLAMA_WEIGHT_SPLIT is active: the split GPU weights are invisible to --fit, run with --fit off or unset LLAMA_WEIGHT_SPLIT");
++        }
++    }
++
+     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
+     dmds_t dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+ 
+@@ -992,6 +1018,9 @@ enum common_params_fit_status common_fit_params(
+     try {
+         common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level);
+         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
++    } catch (const common_params_fit_weight_split & e) {
++        LOG_WRN("%s: cannot fit params: %s\n", __func__, e.what());
++        status = COMMON_PARAMS_FIT_STATUS_WEIGHT_SPLIT;
+     } catch (const common_params_fit_exception & e) {
+         LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
+         status = COMMON_PARAMS_FIT_STATUS_FAILURE;
+diff --git a/common/fit.h b/common/fit.h
+index 431c4183..31f755ef 100644
+--- a/common/fit.h
++++ b/common/fit.h
+@@ -10,6 +10,7 @@ enum common_params_fit_status {
+     COMMON_PARAMS_FIT_STATUS_SUCCESS = 0, // found allocations that are projected to fit
+     COMMON_PARAMS_FIT_STATUS_FAILURE = 1, // could not find allocations that are projected to fit
+     COMMON_PARAMS_FIT_STATUS_ERROR   = 2, // a hard error occurred, e.g. because no model could be found at the specified path
++    COMMON_PARAMS_FIT_STATUS_WEIGHT_SPLIT = 3, // LLAMA_WEIGHT_SPLIT is active: --fit cannot plan it
+ };
+ 
+ // a second model that shares the devices of the main model, e.g. a draft model
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 2341fa6c..b61cc679 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -493,6 +493,7 @@ extern "C" {
+         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
+         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
+         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
++        GGML_TENSOR_FLAG_SPLIT_START = 32, // ...starts a new backend scheduler split
+     };
+ 
+     enum ggml_tri_type {
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index b70d0d87..40a021f8 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1738,8 +1738,12 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+ 
+             GGML_ASSERT(node_backend_id != -1); // all nodes should be assigned by now, this can happen if there is no CPU fallback
+ 
++            // start a new split at an explicit boundary, so that the inputs of the next split can be
++            // prefetched while this split computes (see ggml_backend_sched_prefetch_inputs), even when
++            // the boundary is between two nodes of the same backend
++            bool need_new_split = (node->flags & GGML_TENSOR_FLAG_SPLIT_START) && i > split->i_start;
++
+             // check if we should start a new split based on the sources of the current node
+-            bool need_new_split = false;
+             if (node_backend_id == cur_backend_id && split->n_inputs > 0) {
+                 for (int j = 0; j < GGML_MAX_SRC; j++) {
+                     struct ggml_tensor * src = node->src[j];
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index f23a71a6..247d6cfd 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1302,6 +1302,9 @@ struct ggml_backend_vk_context {
+     // Per-context spin-wait state: set by this context's graph_compute and read
+     // by this context's waits. Never shared through the cached vk_device.
+     bool spin_eligible {};
++    // The latest graph had no matrix multiply (0 tokens): it is neutral, it must not
++    // change the eligibility of the submits already pending.
++    bool spin_graph_neutral {};
+     // Eligibility of the outstanding graph submissions, captured when they are
+     // queued and consumed by the wait that covers them.
+     bool spin_wait_graph {};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index b2806e34..c63b6319 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4,6 +4,7 @@
+ #include <chrono>
+ #include <thread>
+ #include <cstdlib>
++#include <atomic>
+ 
+ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
+     vk::PhysicalDeviceProperties props = device.getProperties();
+@@ -415,12 +416,23 @@ static bool ggml_vk_poll_fence(vk_device& device, vk::Fence fence, std::chrono::
+     }
+ }
+ 
++// One warning when a bounded sleep-poll gives up and the caller blocks instead.
++static void ggml_vk_log_sleep_poll_timeout(const char * what, uint32_t max_ms) {
++    static std::atomic<bool> logged {false};
++    if (!logged.exchange(true)) {
++        GGML_LOG_WARN("ggml_vulkan: sleep-poll for %s exceeded %u ms, falling back to the blocking wait\n", what, max_ms);
++    }
++}
++
+ // Past the spin streak, poll the fence with short sleeps instead of a blocking wait: the
+ // blocking wait's wake-up latency halves decode on this GPU, while a sleep between polls lets
+ // the core idle (measured on a Radeon 530 laptop, tg1024 Qwen3-4B: busy spin 8.8 t/s at a
+ // 90 C CPU package, blocking wait 4.9 t/s at 80 C).
+-static void ggml_vk_sleep_poll_fence(vk_device& device, vk::Fence fence, uint32_t sleep_us, uint32_t max_ms, const char * what) {
+-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_ms);
++// Bounded by the caller's deadline (GGML_VK_SLEEP_POLL_MAX_MS, shared by one wait's fences): a
++// stuck fence must not wake the CPU forever. Returns true when the fence is ready, false when the
++// bound expired (the caller then falls back to the blocking wait). The expiry is logged once.
++static bool ggml_vk_sleep_poll_fence(vk_device& device, vk::Fence fence, uint32_t sleep_us,
++        std::chrono::steady_clock::time_point deadline, const char * what) {
+     for (;;) {
+         vk::Result result;
+         try {
+@@ -431,30 +443,59 @@ static void ggml_vk_sleep_poll_fence(vk_device& device, vk::Fence fence, uint32_
+             throw;
+         }
+         if (result == vk::Result::eSuccess) {
+-            return;
++            return true;
+         }
+         if (result != vk::Result::eNotReady) {
+             GGML_LOG_ERROR("ggml_vulkan: error %s from getFenceStatus(%s) at %s:%d\n", to_string(result).c_str(), what, __FILE__, __LINE__);
+             throw vk::SystemError(vk::make_error_code(result), "ggml_vulkan: getFenceStatus");
+         }
+-        // A fence that never signals must not wake the CPU forever: after max_ms of
+-        // sleep-polling, fall back to the blocking wait the caller would otherwise use.
+         if (std::chrono::steady_clock::now() >= deadline) {
+-            GGML_LOG_WARN("ggml_vulkan: %s not signalled after %u ms of sleep-polling, falling back to a blocking wait\n", what, max_ms);
+-            VK_CHECK(device->device.waitForFences({ fence }, true, UINT64_MAX), "waitForFences", device);
+-            return;
++            ggml_vk_log_sleep_poll_timeout(what, device->sleep_poll_max_ms);
++            return false;
+         }
+         std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+     }
+ }
+ 
++// Process-wide count of loaded models with an accepted dual-bus weight split. The loader adds
++// on accept and the model destructor removes. Read at use so no context or device caches a
++// stale decision. GGML_VK_SPLIT_WAITS=1 in the environment stays a read-only testing override.
++static std::atomic<int> g_split_waits_models{0};
++
++static void ggml_backend_vk_set_split_waits(bool add) {
++    g_split_waits_models.fetch_add(add ? 1 : -1, std::memory_order_relaxed);
++}
++
++static bool ggml_vk_split_waits() {
++    if (g_split_waits_models.load(std::memory_order_relaxed) > 0) {
++        return true;
++    }
++    static const bool env_override = [] {
++        const char * env = getenv("GGML_VK_SPLIT_WAITS");
++        return env != nullptr && *env != '\0' && strcmp(env, "0") != 0;
++    }();
++    return env_override;
++}
++
+ // Called by graph_compute with the graph's token count (0 = no matrix multiply: no spin).
+ // Graphs of up to spin_max_tokens tokens (decode, batched decode, speculative verification)
+ // are eligible; prompt batches are not.
+ // The gap that re-arms a streak is measured from the previous eligible graph's completion,
+ // so a slow token cannot renew the streak while the GPU stays busy.
+ static void ggml_vk_spin_note_graph(ggml_backend_vk_context * ctx, int64_t tokens) {
+-    ctx->spin_eligible = ctx->device->spin_wait && tokens > 0 && tokens <= (int64_t) ctx->device->spin_max_tokens;
++    ctx->spin_graph_neutral = false;
++    if (!ctx->device->spin_wait) {
++        ctx->spin_eligible = false;
++        return;
++    }
++    if (tokens == 0 && ggml_vk_split_waits()) {
++        // No matrix multiply (norms, concat, rope, attention ...): neutral. Leave the
++        // eligibility of the pending submits as it was, and do not touch the streak.
++        ctx->spin_graph_neutral = true;
++        return;
++    }
++    // without the split, a graph with no matrix multiply is not eligible (patch 0001/0004 behaviour)
++    ctx->spin_eligible = tokens > 0 && tokens <= (int64_t) ctx->device->spin_max_tokens;
+     if (!ctx->spin_eligible) {
+         return;
+     }
+@@ -476,6 +517,11 @@ static void ggml_vk_spin_note_graph(ggml_backend_vk_context * ctx, int64_t token
+ // spin_wait_any records whether any of them was eligible: it keeps the re-arm stamp fresh
+ // after a mixed prompt+decode wait that did not poll.
+ static void ggml_vk_spin_note_submit(ggml_backend_vk_context * ctx) {
++    if (ctx->spin_graph_neutral) {
++        // Neutral graph: keep the pending submits' eligibility unchanged. With nothing
++        // pending nothing is captured, so the wait blocks rather than polls.
++        return;
++    }
+     ctx->spin_wait_eligible = ctx->spin_wait_graph ? (ctx->spin_wait_eligible && ctx->spin_eligible) : ctx->spin_eligible;
+     ctx->spin_wait_any      = ctx->spin_wait_graph ? (ctx->spin_wait_any      || ctx->spin_eligible) : ctx->spin_eligible;
+     ctx->spin_wait_graph = true;
+@@ -512,16 +558,29 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+     }
+ 
+     // An eligible decode wait that may not busy-poll (streak or per-wait cap spent) sleep-polls.
++    // This is patch 0003's sleep-poll and applies with or without the split. (Rev 5.1 gated it on
++    // GGML_VK_SPLIT_WAITS, which made every unsplit wait after the spin streak block: 5-7 t/s.)
+     const bool sleep_poll = ctx->device->spin_wait && ctx->spin_wait_eligible && ctx->device->spin_sleep_us != 0;
+ 
++    // The almost-ready and final fence sleep-polls share one deadline, so one wait cannot
++    // sleep-poll for twice the cap.
++    std::chrono::steady_clock::time_point sleep_deadline{};
++    bool sleep_deadline_set = false;
++    const auto sleep_poll_fence = [&](vk::Fence fence, const char * what) {
++        if (!sleep_deadline_set) {
++            sleep_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ctx->device->sleep_poll_max_ms);
++            sleep_deadline_set = true;
++        }
++        return ggml_vk_sleep_poll_fence(ctx->device, fence, ctx->device->spin_sleep_us, sleep_deadline, what);
++    };
++
+     // Poll one fence against the shared absolute deadline, then fall back to the
+     // sleep-poll or the blocking wait.
+     const auto wait_fence = [&](vk::Fence fence, const char * what) {
+         if (poll_allowed && ggml_vk_poll_fence(ctx->device, fence, poll_deadline, poll_bounded, what)) {
+             return;
+         }
+-        if (sleep_poll) {
+-            ggml_vk_sleep_poll_fence(ctx->device, fence, ctx->device->spin_sleep_us, ctx->device->sleep_poll_max_ms, what);
++        if (sleep_poll && sleep_poll_fence(fence, what)) {
+             return;
+         }
+         VK_CHECK(ctx->device->device.waitForFences({ fence }, true, UINT64_MAX), "waitForFences", ctx->device);
+@@ -544,6 +603,10 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+     // blocks at its deadline instead of polling on.
+     if (poll_allowed || sleep_poll) {
+         wait_fence(ctx->fence, "fence");
++    } else if (ctx->device->spin_wait && ggml_vk_split_waits()) {
++        // With the split, prompt/ineligible work blocks. Without it, keep patch 0003's
++        // unconditional poll below.
++        VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "fence", ctx->device);
+     } else {
+         ggml_vk_poll_fence(ctx->device, ctx->fence, {}, false, "fence");
+     }
+@@ -14155,9 +14218,16 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
+             cpy_ctx = ggml_vk_get_compute_ctx(ctx);
+         }
+ 
+-        return ggml_vk_buffer_write_async(cpy_ctx, dst_buf,
++        const bool written = ggml_vk_buffer_write_async(cpy_ctx, dst_buf,
+                                           vk_tensor_offset(dst) + dst->view_offs,
+                                           src->data, ggml_nbytes(src));
++        if (written && !ctx->device->async_use_transfer_queue) {
++            // The copy was recorded on the compute queue, outside the graph's hazard tracking: register dst
++            // so the next shader read gets a transfer-write -> shader-read barrier (a device
++            // with several queues can still route copies through compute, so test the queue actually used).
++            ctx->unsynced_nodes_written.push_back(dst);
++        }
++        return written;
+     }
+ 
+     return false;
+@@ -16899,8 +16969,38 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
+     if (vkev->has_event) {
+         vk::Semaphore sem = vkev->tl_semaphore.s;
+         uint64_t val = vkev->tl_semaphore.value;
+-        vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, sem, val};
+-        VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
++
++        // A blocking wait costs a deep-idle wake-up (milliseconds) on this laptop. When
++        // sleep-polling is configured, poll the timeline counter with a sleep between
++        // checks, bounded, and fall back to the blocking wait.
++        bool signaled = false;
++        if (ggml_vk_split_waits() && device->spin_wait && device->spin_sleep_us > 0) {
++            const uint32_t sleep_poll_max_ms = device->sleep_poll_max_ms;   // patch 0004's cap
++            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(sleep_poll_max_ms);
++            for (;;) {
++                uint64_t current = 0;
++                try {
++                    current = device->device.getSemaphoreCounterValue(sem);
++                } catch (vk::DeviceLostError &) {
++                    ggml_vk_print_device_lost_info(device);
++                    GGML_LOG_ERROR("ggml_vulkan: getSemaphoreCounterValue(event_synchronize) at %s:%d\n", __FILE__, __LINE__);
++                    throw;
++                }
++                if (current >= val) {
++                    signaled = true;
++                    break;
++                }
++                if (std::chrono::steady_clock::now() >= deadline) {
++                    ggml_vk_log_sleep_poll_timeout("event_synchronize", sleep_poll_max_ms);
++                    break;
++                }
++                std::this_thread::sleep_for(std::chrono::microseconds(device->spin_sleep_us));
++            }
++        }
++        if (!signaled) {
++            vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, sem, val};
++            VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
++        }
+ 
+         // Reset and move submitted events
+         for (auto& event : vkev->events_submitted) {
+@@ -17019,6 +17119,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+     if (strcmp(name, "ggml_backend_fusion_get") == 0) {
+         return (void *) ggml_backend_vk_fusion_get;
+     }
++    if (strcmp(name, "ggml_backend_vk_set_split_waits") == 0) {
++        return (void *) ggml_backend_vk_set_split_waits;
++    }
+     if (strcmp(name, "ggml_backend_fusion_stats_init") == 0) {
+         return (void *) ggml_backend_vk_fusion_stats_init;
+     }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 9066e061..0ee366a3 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -578,6 +578,7 @@ llama_context::llama_context(
+             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
+             cparams.offload_kqv &&
+             !model.has_tensor_overrides() &&
++            !model.has_weight_split() &&
+             cparams.moe_cache_size == 0; // not supported by the MoE cache
+ 
+         // pipeline parallelism requires support for async compute and events in all devices
+@@ -4189,6 +4190,9 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter
+ 
+ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params lopt_params) {
+     GGML_ASSERT(!opt_ctx);
++    if (model->has_weight_split()) {
++        throw std::runtime_error("llama_opt_init: the model has LLAMA_WEIGHT_SPLIT weights; optimizer initialization needs the unsplit weights, unset LLAMA_WEIGHT_SPLIT");
++    }
+     model->hparams.n_ctx_train = lopt_params.n_ctx_train > 0 ? lopt_params.n_ctx_train : n_ctx();
+     const uint32_t n_batch     = std::min(this->n_batch(),  model->hparams.n_ctx_train);
+     const uint32_t n_ubatch    = std::min(this->n_ubatch(), n_batch);
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 3ac617b0..c41cd204 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -112,6 +112,16 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
+ LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
+ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
+ 
++// whether LLAMA_WEIGHT_SPLIT is set to a valid fraction
++LLAMA_API bool llama_weight_split_requested();
++
++// the LLAMA_WEIGHT_SPLIT guards, shared by the model loader and --fit:
++// returns nullptr when the split would be active, else the reason it is disabled
++LLAMA_API const char * llama_weight_split_guard(
++        const struct llama_model_params * params,
++        const std::vector<ggml_backend_dev_t> & devices,
++        bool hadamard_folded);
++
+ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
+ 
+ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 3cee72df..5a080d65 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -21,6 +21,7 @@
+ #include <cmath>
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <cstring>
+ #include <numeric>
+ #include <sstream>
+@@ -1680,20 +1681,85 @@ ggml_tensor * llm_graph_context::build_rope_indexer(ggml_tensor * cur, ggml_tens
+     return rp.n_rot > 0 && rp.n_offs > 0 ? ggml_rope_set_offset(res, rp.n_offs) : res;
+ }
+ 
++// the scheduler backend whose device owns the buffer of `t`, or nullptr if the scheduler has no
++// backend for that device
++static ggml_backend_t sched_backend_for_tensor(ggml_backend_sched_t sched, const ggml_tensor * t) {
++    if (sched == nullptr || t == nullptr || t->buffer == nullptr) {
++        return nullptr;
++    }
++
++    const ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
++
++    const int n_backends = ggml_backend_sched_get_n_backends(sched);
++    for (int i = 0; i < n_backends; ++i) {
++        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
++        if (ggml_backend_get_device(backend) == dev) {
++            return backend;
++        }
++    }
++
++    return nullptr;
++}
++
++void llm_graph_context::set_acc_prec(ggml_tensor * res, ggml_prec prec) const {
++    // a split join is concat(y_g, y_c): the concat has no accumulator, so set it on both halves
++    if (res != nullptr && res->op == GGML_OP_CONCAT && res->src[0] != nullptr && res->src[1] != nullptr &&
++        res->src[0]->op == GGML_OP_MUL_MAT && res->src[1]->op == GGML_OP_MUL_MAT &&
++        model.is_weight_split_half(res->src[0]->src[0]) && model.is_weight_split_half(res->src[1]->src[0])) {
++        ggml_prec_set_acc(res->src[0], prec);
++        ggml_prec_set_acc(res->src[1], prec);
++        return;
++    }
++    ggml_prec_set_acc(res, prec);
++}
++
+ ggml_tensor * llm_graph_context::build_lora_mm(
+           ggml_tensor * w,
+           ggml_tensor * cur,
+           ggml_tensor * w_s) const {
+     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+-    ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
+ 
+-    if (prec_policy) {
+-        prec_policy->apply(res);
++    ggml_tensor * res;
++
++    const llama_weight_split * sp = model.get_weight_split(w);
++
++    if (sp != nullptr && sched != nullptr) {
++        // run both halves at once: the GPU half starts a new split, so cur_mm is prefetched to
++        // the host for the CPU half, and the concat joins the two results on the GPU
++        ggml_tensor * y_g = ggml_mul_mat(ctx0, sp->gpu, cur_mm);
++        y_g->flags |= GGML_TENSOR_FLAG_SPLIT_START;
++
++        ggml_tensor * y_c = ggml_mul_mat(ctx0, sp->cpu, cur_mm);
++        ggml_backend_sched_set_tensor_backend(sched, y_c, backend_cpu);
++
++        res = ggml_concat(ctx0, y_g, y_c, 0);
++
++        if (ggml_backend_t gb = sched_backend_for_tensor(sched, sp->gpu)) {
++            if (ggml_backend_supports_op(gb, res)) {
++                ggml_backend_sched_set_tensor_backend(sched, res, gb);
++            }
++        }
++
++        // apply() keys on res->src[0], which for a split half is not the original weight `w`:
++        // resolve the policy of `w` and set it on both matmuls
++        if (prec_policy) {
++            const auto it = prec_policy->prec_src1.find(w);
++            if (it != prec_policy->prec_src1.end()) {
++                ggml_prec_set_src(y_g, it->second, 1);
++                ggml_prec_set_src(y_c, it->second, 1);
++            }
++        }
++    } else {
++        res = ggml_mul_mat(ctx0, w, cur_mm);
++
++        if (prec_policy) {
++            prec_policy->apply(res);
++        }
+     }
+ 
+     if (w->type == GGML_TYPE_NVFP4) {
+-        ggml_prec_set_acc(res, GGML_PREC_BF16);
++        set_acc_prec(res, GGML_PREC_BF16);
+     }
+ 
+     if (w_s) {
+@@ -1721,6 +1787,126 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+     return res;
+ }
+ 
++std::vector<ggml_tensor *> llm_graph_context::build_lora_mm_group(
++        const std::vector<std::pair<ggml_tensor *, ggml_tensor *>> & ws,
++        ggml_tensor * cur) const {
++    const int n = (int) ws.size();
++
++    std::vector<ggml_tensor *> res(n, nullptr);
++
++    // resolve the splits first: with none, keep the plain per-weight sequence exactly as before
++    std::vector<const llama_weight_split *> sp(n, nullptr);
++    bool any_split = false;
++    for (int i = 0; i < n; ++i) {
++        if (sched != nullptr) {
++            sp[i] = model.get_weight_split(ws[i].first);
++        }
++        any_split = any_split || sp[i] != nullptr;
++    }
++
++    if (!any_split) {
++        for (int i = 0; i < n; ++i) {
++            res[i] = build_lora_mm(ws[i].first, cur, ws[i].second);
++        }
++        return res;
++    }
++
++    std::vector<ggml_tensor *> cur_mm(n);
++    for (int i = 0; i < n; ++i) {
++        cur_mm[i] = build_hadamard_input(ws[i].first, cur);
++    }
++
++    // ggml_visit_parents_graph walks the sources depth-first, so creation order alone does not
++    // decide the node order. Expanding each half as it is created pins the order to
++    // [all GPU halves][all CPU halves]; the joins then follow when the output is expanded.
++    // Early expansion marks these halves as compute nodes, so this is only safe for
++    // projections whose result is always used: q/k/v (Qcur/Kcur/Vcur) and up/gate. Do not
++    // extend it to optional branches.
++    std::vector<ggml_tensor *> y_g(n, nullptr);
++    std::vector<ggml_tensor *> y_c(n, nullptr);
++
++    bool started = false;
++    for (int i = 0; i < n; ++i) {
++        if (sp[i] == nullptr) {
++            continue;
++        }
++        y_g[i] = ggml_mul_mat(ctx0, sp[i]->gpu, cur_mm[i]);
++        if (!started) {
++            // start the GPU split here, after the ops that precede the group
++            y_g[i]->flags |= GGML_TENSOR_FLAG_SPLIT_START;
++            started = true;
++        }
++        if (gf != nullptr) {
++            ggml_build_forward_expand(gf, y_g[i]);
++        }
++    }
++    for (int i = 0; i < n; ++i) {
++        if (sp[i] == nullptr) {
++            continue;
++        }
++        y_c[i] = ggml_mul_mat(ctx0, sp[i]->cpu, cur_mm[i]);
++        ggml_backend_sched_set_tensor_backend(sched, y_c[i], backend_cpu);
++        if (gf != nullptr) {
++            ggml_build_forward_expand(gf, y_c[i]);
++        }
++    }
++
++    for (int i = 0; i < n; ++i) {
++        if (sp[i] != nullptr) {
++            res[i] = ggml_concat(ctx0, y_g[i], y_c[i], 0);
++
++            if (ggml_backend_t gb = sched_backend_for_tensor(sched, sp[i]->gpu)) {
++                if (ggml_backend_supports_op(gb, res[i])) {
++                    ggml_backend_sched_set_tensor_backend(sched, res[i], gb);
++                }
++            }
++
++            // apply() keys on res->src[0], which for a split half is not the original weight:
++            // resolve the policy of the weight and set it on both matmuls
++            if (prec_policy) {
++                const auto it = prec_policy->prec_src1.find(ws[i].first);
++                if (it != prec_policy->prec_src1.end()) {
++                    ggml_prec_set_src(y_g[i], it->second, 1);
++                    ggml_prec_set_src(y_c[i], it->second, 1);
++                }
++            }
++        } else {
++            res[i] = ggml_mul_mat(ctx0, ws[i].first, cur_mm[i]);
++
++            if (prec_policy) {
++                prec_policy->apply(res[i]);
++            }
++        }
++
++        if (ws[i].first->type == GGML_TYPE_NVFP4) {
++            set_acc_prec(res[i], GGML_PREC_BF16);
++        }
++
++        if (ws[i].second) {
++            res[i] = ggml_mul(ctx0, res[i], ws[i].second);
++        }
++
++        for (const auto & lora : *loras) {
++            llama_adapter_lora_weight * lw = lora.first->get_weight(ws[i].first);
++            if (lw == nullptr) {
++                continue;
++            }
++
++            const float adapter_scale = lora.second;
++            const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
++
++            ggml_tensor * ab_cur = ggml_mul_mat(
++                    ctx0, lw->b,
++                    ggml_mul_mat(ctx0, lw->a, cur));
++
++            ab_cur = ggml_scale(ctx0, ab_cur, scale);
++            res[i] = ggml_add(ctx0, res[i], ab_cur);
++        }
++    }
++
++    return res;
++}
++
+ llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
+           ggml_tensor * cur) const {
+     llm_graph_amax_src1 result = {
+@@ -1916,8 +2102,14 @@ llm_graph_qkv llm_graph_context::build_qkv(
+             Vcur = ggml_cont(ctx0, Vcur);
+         }
+     } else {
+-        // separate Q/K/V path
+-        Qcur = build_lora_mm(layer.wq, cur, layer.wq_s);
++        // separate Q/K/V path: one grouped split for the three projections (see build_lora_mm_group)
++        const auto mm = build_lora_mm_group({
++                { layer.wq, layer.wq_s },
++                { layer.wk, layer.wk_s },
++                { layer.wv, layer.wv_s },
++            }, cur);
++
++        Qcur = mm[0];
+         if (reshape) {
+             cb(Qcur, "Qcur", il);
+         }
+@@ -1931,7 +2123,7 @@ llm_graph_qkv llm_graph_context::build_qkv(
+             Qcur = ggml_clamp(ctx0, Qcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
+             cb(Qcur, "Qcur_clamped", il);
+         }
+-        Kcur = build_lora_mm(layer.wk, cur, layer.wk_s);
++        Kcur = mm[1];
+         if (reshape) {
+             cb(Kcur, "Kcur", il);
+         }
+@@ -1945,7 +2137,7 @@ llm_graph_qkv llm_graph_context::build_qkv(
+             Kcur = ggml_clamp(ctx0, Kcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
+             cb(Kcur, "Kcur_clamped", il);
+         }
+-        Vcur = build_lora_mm(layer.wv, cur, layer.wv_s);
++        Vcur = mm[2];
+         if (reshape) {
+             cb(Vcur, "Vcur", il);
+         }
+@@ -2020,7 +2212,102 @@ ggml_tensor * llm_graph_context::build_ffn(
+     GGML_ASSERT(!gate_s || !is_scaled_low_precision(gate) || !has_lora(gate));
+     GGML_ASSERT(!down_s || !is_scaled_low_precision(down) || !has_lora(down));
+ 
+-    ggml_tensor * tmp = up ? build_lora_mm(up, cur) : cur;
++    // tensor-parallel FFN: activate each half on its own device, K-split down, add the two partial
++    // outputs on the GPU. One join per FFN instead of two (rev 5: one after up/gate, one after down).
++    const llama_ffn_tp * tp = down != nullptr ? model.get_ffn_tp(down) : nullptr;
++    if (tp != nullptr && (has_lora(up) || has_lora(gate) || has_lora(down))) {
++        // a LoRA on a TP weight keeps the ordinary path, which reads the full down weight
++        static std::atomic<bool> lora_tp_warned{false};
++        if (!lora_tp_warned.exchange(true)) {
++            LLAMA_LOG_WARN("%s: a LoRA adapter is on an FFN tensor-parallel weight, blk.%d falls back to the full ffn_down weight\n",
++                    __func__, il);
++        }
++    }
++    if (tp != nullptr && sched != nullptr && up != nullptr && gate != nullptr && type_gate == LLM_FFN_PAR &&
++            up_b == nullptr && gate_b == nullptr && down_b == nullptr &&
++            up_s == nullptr && gate_s == nullptr && down_s == nullptr && act_scales == nullptr &&
++            !has_lora(up) && !has_lora(gate) && !has_lora(down)) {
++        const llama_weight_split * sp_up   = model.get_weight_split(up);
++        const llama_weight_split * sp_gate = model.get_weight_split(gate);
++
++        // only the split activations that are elementwise per row; the clamped SiLU path is not
++        bool clamp = type_op == LLM_FFN_SILU && il >= 0 && hparams.swiglu_clamp_shexp[il] > 1e-6f;
++        const bool act_ok = !clamp &&
++            (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU || type_op == LLM_FFN_GELU_ERF || type_op == LLM_FFN_RELU);
++
++        if (sp_up != nullptr && sp_gate != nullptr && act_ok &&
++                sp_up->rows == tp->rows && sp_gate->rows == tp->rows) {
++            auto apply_act = [&](ggml_tensor * g, ggml_tensor * u) -> ggml_tensor * {
++                switch (type_op) {
++                    case LLM_FFN_SILU:     return ggml_swiglu_split   (ctx0, g, u);
++                    case LLM_FFN_GELU:     return ggml_geglu_split    (ctx0, g, u);
++                    case LLM_FFN_GELU_ERF: return ggml_geglu_erf_split(ctx0, g, u);
++                    case LLM_FFN_RELU:     return ggml_reglu_split    (ctx0, g, u);
++                    default:               return nullptr;
++                }
++            };
++
++            // a split half is not the original weight, so apply the precision policy by hand
++            auto apply_prec = [&](ggml_tensor * mm, ggml_tensor * w) {
++                if (prec_policy) {
++                    const auto it = prec_policy->prec_src1.find(w);
++                    if (it != prec_policy->prec_src1.end()) {
++                        ggml_prec_set_src(mm, it->second, 1);
++                    }
++                }
++            };
++
++            // GPU half starts the split; the CPU half is pinned to the CPU backend.
++            // gate is the first source of the activation, so it is the first GPU node visited
++            ggml_tensor * up_g = ggml_mul_mat(ctx0, sp_up->gpu, cur);
++            apply_prec(up_g, up);
++            cb(up_g, "ffn_up", il);
++            ggml_tensor * gate_g = ggml_mul_mat(ctx0, sp_gate->gpu, cur);
++            apply_prec(gate_g, gate);
++            gate_g->flags |= GGML_TENSOR_FLAG_SPLIT_START;
++            cb(gate_g, "ffn_gate", il);
++            ggml_tensor * h_g = apply_act(gate_g, up_g);
++            cb(h_g, "ffn_act", il);
++            ggml_tensor * y_g = ggml_mul_mat(ctx0, tp->down_gpu, h_g);
++            apply_prec(y_g, down);
++
++            ggml_tensor * up_c = ggml_mul_mat(ctx0, sp_up->cpu, cur);
++            apply_prec(up_c, up);
++            ggml_backend_sched_set_tensor_backend(sched, up_c, backend_cpu);
++            cb(up_c, "ffn_up", il);
++            ggml_tensor * gate_c = ggml_mul_mat(ctx0, sp_gate->cpu, cur);
++            apply_prec(gate_c, gate);
++            ggml_backend_sched_set_tensor_backend(sched, gate_c, backend_cpu);
++            cb(gate_c, "ffn_gate", il);
++            ggml_tensor * h_c = apply_act(gate_c, up_c);
++            ggml_backend_sched_set_tensor_backend(sched, h_c, backend_cpu);
++            cb(h_c, "ffn_act", il);
++            ggml_tensor * y_c = ggml_mul_mat(ctx0, tp->down_cpu, h_c);
++            apply_prec(y_c, down);
++            ggml_backend_sched_set_tensor_backend(sched, y_c, backend_cpu);
++
++            // the only cross-bus join: the CPU partial output is added to the GPU one
++            ggml_tensor * y = ggml_add(ctx0, y_g, y_c);
++            if (ggml_backend_t gb = sched_backend_for_tensor(sched, tp->down_gpu)) {
++                if (ggml_backend_supports_op(gb, y)) {
++                    ggml_backend_sched_set_tensor_backend(sched, y, gb);
++                }
++            }
++            cb(y, "ffn_down", il);
++            return y;
++        }
++    }
++
++    // for the parallel gate, up and gate read the same input: build them as one grouped split
++    ggml_tensor * tmp = cur;
++    ggml_tensor * gate_mm = nullptr;
++    if (up && gate && type_gate == LLM_FFN_PAR) {
++        const auto mm = build_lora_mm_group({ { up, nullptr }, { gate, nullptr } }, cur);
++        tmp     = mm[0];
++        gate_mm = mm[1];
++    } else if (up) {
++        tmp = build_lora_mm(up, cur);
++    }
+     cb(tmp, "ffn_up", il);
+ 
+     if (up_b) {
+@@ -2042,7 +2329,8 @@ ggml_tensor * llm_graph_context::build_ffn(
+                 } break;
+             case LLM_FFN_PAR:
+                 {
+-                    cur = build_lora_mm(gate, cur);
++                    // gate_mm exists only when up was built as the grouped split with gate
++                    cur = gate_mm != nullptr ? gate_mm : build_lora_mm(gate, cur);
+                     cb(cur, "ffn_gate", il);
+                 } break;
+         }
+@@ -2181,7 +2469,7 @@ ggml_tensor * llm_graph_context::build_ffn(
+         cur = build_lora_mm(down, cur);
+         if (arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE || arch == LLM_ARCH_JAIS2) {
+             // GLM4, GLM4_MOE, and JAIS2 have numerical issues with F16 accumulators
+-            ggml_prec_set_acc(cur, GGML_PREC_BF16);
++            set_acc_prec(cur, GGML_PREC_BF16);
+         }
+     }
+ 
+@@ -2287,7 +2575,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
+         if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
+             // the reference computes the router in F32: https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/inference/model.py#L565
+-            ggml_prec_set_acc(logits, GGML_PREC_F32);
++            set_acc_prec(logits, GGML_PREC_F32);
+         }
+         cb(logits, "ffn_moe_logits", il);
+     } else {
+@@ -3444,7 +3732,7 @@ ggml_tensor * llm_graph_context::build_attn(
+         if (arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE || arch == LLM_ARCH_JAIS2) {
+             // GLM4, GLM4_MOE, and JAIS2 have numerical issues with F16 accumulators
+             cur = build_lora_mm(wo, cur);
+-            ggml_prec_set_acc(cur, GGML_PREC_BF16);
++            set_acc_prec(cur, GGML_PREC_BF16);
+             if (wo_s) {
+                 cur = ggml_mul(ctx0, cur, wo_s);
+             }
+@@ -3533,7 +3821,7 @@ ggml_tensor * llm_graph_context::build_attn(
+         if (arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE) {
+             // GLM4 and GLM4_MOE have numerical issues with F16 accumulators
+             cur = build_lora_mm(wo, cur);
+-            ggml_prec_set_acc(cur, GGML_PREC_BF16);
++            set_acc_prec(cur, GGML_PREC_BF16);
+             if (wo_s) {
+                 cur = ggml_mul(ctx0, cur, wo_s);
+             }
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index d3b527dc..ebc99f9f 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1135,6 +1135,19 @@ struct llm_graph_context {
+               ggml_tensor * cur,
+               ggml_tensor * w_s = nullptr) const;
+ 
++    // set the accumulator precision of a matmul; a split join is a concat, which has no
++    // accumulator, so apply it to the two matmul halves instead
++    void set_acc_prec(
++              ggml_tensor * res,
++              ggml_prec     prec) const;
++
++    // build_lora_mm for several weights that share the same input `cur`, with the split
++    // (LLAMA_WEIGHT_SPLIT) halves grouped: all GPU halves in one split, then all CPU halves,
++    // then all the joins. Returns one result per weight, in the same order.
++    std::vector<ggml_tensor *> build_lora_mm_group(
++              const std::vector<std::pair<ggml_tensor *, ggml_tensor *>> & ws,
++              ggml_tensor * cur) const;
++
+     // do mat_mul_id, while optionally apply lora and per-expert scale
+     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see build_moe_cache_slots)
+     ggml_tensor * build_lora_mm_id(
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 2cbee61d..75c64c53 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1210,7 +1210,7 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
+ 
+ struct ggml_tensor * llama_model_loader::create_tensor(
+         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
+-        const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
++        const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags, bool force_cpu) {
+     // set below, before buft_for_tensor() runs
+     bool is_lazy = false;
+ 
+@@ -1326,8 +1326,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+ 
+         ggml_backend_buffer_type_t buft = nullptr;
+ 
++        // the dual-bus weight split needs the weight in plain host memory (its rows are split and
++        // viewed), so it wins over the repacking extra buffer types; an explicit -ot override is
++        // excluded earlier (see weight_split_eligible)
++        if (force_cpu) {
++            buft = ggml_backend_cpu_buffer_type();
++        }
++
+         // check overrides
+-        if (tensor_buft_overrides) {
++        if (!buft && tensor_buft_overrides) {
+             std::string tensor_name = tn.str();
+             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
+                 std::regex pattern(overrides->pattern);
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index ed59079a..e1cfd405 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -234,7 +234,8 @@ struct llama_model_loader {
+ 
+     struct ggml_tensor * create_tensor(
+         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
+-        const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
++        const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
++        bool force_cpu = false);
+ 
+     void done_getting_tensors(bool partial = false) const;
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 7c75ab55..d66f73ea 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -29,6 +29,7 @@
+ #include <cassert>
+ #include <cfloat>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <cmath>
+ #include <functional>
+@@ -40,6 +41,61 @@
+ #include <string>
+ #include <vector>
+ 
++bool llama_weight_split_requested() {
++    const char * env = getenv("LLAMA_WEIGHT_SPLIT");
++    if (env == nullptr || *env == '\0') {
++        return false;
++    }
++    char * end = nullptr;
++    const float frac = strtof(env, &end);
++    return end != env && *end == '\0' && frac > 0.0f && frac < 1.0f;
++}
++
++const char * llama_weight_split_guard(
++        const llama_model_params * params,
++        const std::vector<ggml_backend_dev_t> & devices,
++        bool hadamard_folded) {
++    if (params->split_mode != LLAMA_SPLIT_MODE_LAYER && params->split_mode != LLAMA_SPLIT_MODE_NONE) {
++        return "split mode is not layer or none (-sm row/tensor)";
++    }
++    if (getenv("GGML_VK_PERF_LOGGER") != nullptr) {
++        return "GGML_VK_PERF_LOGGER is set";
++    }
++    if (hadamard_folded) {
++        return "the model is Hadamard-folded";
++    }
++
++    // count every selected device, not only the ones that got layers
++    std::vector<ggml_backend_dev_t> gpu_devs;
++    for (ggml_backend_dev_t dev : devices) {
++        const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
++        if (type == GGML_BACKEND_DEVICE_TYPE_CPU || type == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
++            continue;
++        }
++        if (type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
++            // integrated GPU shares host memory (UMA): there is no separate GPU bus to split
++            return "the GPU device is integrated (IGPU/UMA)";
++        }
++        if (std::find(gpu_devs.begin(), gpu_devs.end(), dev) != gpu_devs.end()) {
++            continue;
++        }
++        gpu_devs.push_back(dev);
++        if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev)) {
++            if (strcmp(ggml_backend_reg_name(reg), "RPC") == 0) {
++                return "the model has an RPC device";
++            }
++        }
++    }
++    if (gpu_devs.size() != 1) {
++        return "the model does not have exactly one GPU device";
++    }
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(gpu_devs[0]);
++    if (reg == nullptr || strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0) {
++        return "the GPU device is not Vulkan";
++    }
++    return nullptr;
++}
++
+ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
+     switch (arch) {
+         case LLM_ARCH_CLIP:
+@@ -1383,9 +1439,31 @@ struct llama_model::impl {
+     layer_dev dev_output = {};
+     std::vector<layer_dev> dev_layer;
+ 
+-    bool has_tensor_overrides;
++    bool has_tensor_overrides = false;
+ 
+     std::vector<float> tensor_split_owned;
++
++    // dual-bus weight split (LLAMA_WEIGHT_SPLIT): matching 2D weights are kept in host memory,
++    // the first rows of each are copied to the layer's GPU and multiplied there concurrently
++    bool weight_split = false;
++    float weight_split_frac = 0.0f;
++    std::regex weight_split_pattern;
++    // true while this model's accepted split is counted in the Vulkan wait policy
++    bool weight_split_waits = false;
++    // weights accepted during placement: the split probes passed, load_tensors_split uses exactly this list
++    struct weight_split_entry {
++        ggml_tensor * w;
++        ggml_backend_dev_t dev;
++    };
++    std::vector<weight_split_entry> weight_split_accepted;
++    std::unordered_map<const ggml_tensor *, llama_weight_split> weight_split_map;
++    std::vector<ggml_context_ptr> weight_split_ctxs;
++    std::vector<ggml_backend_buffer_ptr> weight_split_bufs;
++    bool weight_split_override_warned = false;
++
++    // tensor-parallel FFN (LLAMA_WEIGHT_SPLIT_FFN_TP): ffn_down split by input columns
++    bool weight_split_ffn_tp = false;
++    std::unordered_map<const ggml_tensor *, llama_ffn_tp> ffn_tp_map;
+ };
+ 
+ bool llama_prec_policy::apply(ggml_tensor * res) const {
+@@ -1438,6 +1516,22 @@ void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model)
+     }
+ }
+ 
++// the Vulkan wait policy has split-only changes; the backend keeps a process-wide count of
++// models with an accepted split, read at use. Unsplit loads do not touch it.
++static void set_split_waits(const bool add) {
++    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
++        ggml_backend_reg_t reg = ggml_backend_reg_get(i);
++        if (reg == nullptr || strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0) {
++            continue;
++        }
++        auto fn = (void (*)(bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_set_split_waits");
++        if (fn != nullptr) {
++            fn(add);
++        }
++        return;
++    }
++}
++
+ llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
+     if (params.tensor_split != nullptr) {
+         // llama_model_params stores tensor_split as a borrowed pointer, but the model
+@@ -1445,10 +1539,39 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
+         pimpl->tensor_split_owned.assign(params.tensor_split, params.tensor_split + llama_max_devices());
+         this->params.tensor_split = pimpl->tensor_split_owned.data();
+     }
++    // dual-bus weight split, read once here
++    const char * env_split = getenv("LLAMA_WEIGHT_SPLIT");
++    if (env_split && *env_split) {
++        char * end = nullptr;
++        const float frac = strtof(env_split, &end);
++        // strict: the whole string must be a fraction in (0, 1)
++        if (end != env_split && *end == '\0' && frac > 0.0f && frac < 1.0f) {
++            const char * env_pattern = getenv("LLAMA_WEIGHT_SPLIT_PATTERN");
++            try {
++                pimpl->weight_split_pattern = std::regex(env_pattern && *env_pattern ? env_pattern :
++                        "blk\\.[0-9]+\\.(attn_q|attn_k|attn_v|attn_output|ffn_up|ffn_gate|ffn_down)\\.weight");
++                pimpl->weight_split = true;
++                pimpl->weight_split_frac = frac;
++                // tensor-parallel FFN is the default (measured faster on every model); LLAMA_WEIGHT_SPLIT_FFN_TP=0 turns it off
++                const char * env_ffn_tp = getenv("LLAMA_WEIGHT_SPLIT_FFN_TP");
++                pimpl->weight_split_ffn_tp = !(env_ffn_tp != nullptr && strcmp(env_ffn_tp, "0") == 0);
++                LLAMA_LOG_INFO("%s: weight split enabled: %.3f of the rows on the GPU%s\n", __func__, frac,
++                        pimpl->weight_split_ffn_tp ? ", tensor-parallel FFN" : "");
++            } catch (const std::regex_error & e) {
++                LLAMA_LOG_WARN("%s: ignoring LLAMA_WEIGHT_SPLIT=%s: bad LLAMA_WEIGHT_SPLIT_PATTERN: %s\n",
++                        __func__, env_split, e.what());
++            }
++        } else {
++            LLAMA_LOG_WARN("%s: ignoring LLAMA_WEIGHT_SPLIT=%s (expected a fraction in (0, 1))\n", __func__, env_split);
++        }
++    }
+     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
+ }
+ 
+ llama_model::~llama_model() {
++    if (pimpl->weight_split_waits) {
++        set_split_waits(false);
++    }
+     for (auto * lora : loras) {
+         delete lora;
+     }
+@@ -1802,6 +1925,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     // assign the output layer
+     pimpl->dev_output = get_layer_buft_list(n_layer_all);
+ 
++    // LLAMA_WEIGHT_SPLIT is only validated for these cases: disable it, with one warning, for
++    // everything else rather than run an untested mode.
++    if (pimpl->weight_split) {
++        std::vector<ggml_backend_dev_t> dev_list;
++        dev_list.reserve(devices.size());
++        for (const auto & dev : devices) {
++            dev_list.push_back(dev.dev);
++        }
++        const char * reason = llama_weight_split_guard(&params, dev_list,
++                !hdmd.weight_blocks.empty() || !hdmd.inverse_blocks.empty());
++        if (reason != nullptr) {
++            pimpl->weight_split = false;
++            LLAMA_LOG_WARN("%s: LLAMA_WEIGHT_SPLIT disabled: %s\n", __func__, reason);
++        }
++    }
++
+     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
+ 
+     // create tensors for the weights
+@@ -2166,6 +2305,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         }
+     }
+ 
++    load_tensors_split();
++
+     load_tensors_hadamard();
+ 
+     return true;
+@@ -2335,6 +2476,312 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+     }
+ }
+ 
++// split the matching 2D weights by output rows: the first rows go to the layer's GPU, the rest stay
++// in host memory as a view, so a matmul can run both halves at the same time (see build_lora_mm)
++void llama_model_base::load_tensors_split() {
++    if (!pimpl->weight_split) {
++        return;
++    }
++
++    struct entry {
++        std::string name;
++        ggml_tensor * w;
++        ggml_backend_dev_t dev;
++        int64_t rows;
++        ggml_tensor * w_g;
++        bool ksplit;     // ffn_down split by input columns, not by output rows
++        ggml_tensor * w_c;
++    };
++    std::vector<entry> entries;
++
++    // tensor-parallel FFN: when up, gate and down all split, round the K split of down to a
++    // quantization block and use the same row count for up and gate
++    std::map<int, int64_t> ffn_tp_rows;
++    std::map<int, ggml_tensor *> ffn_tp_up;
++    std::map<int, ggml_tensor *> ffn_tp_gate;
++    std::map<int, ggml_tensor *> ffn_tp_down;
++
++    if (pimpl->weight_split_ffn_tp) {
++        struct named_tensor {
++            std::string name;
++            ggml_tensor * w;
++            ggml_backend_dev_t dev;
++        };
++        // only weights the placement guards accepted (the same list the split below uses)
++        std::map<int, named_tensor> up_of, gate_of, down_of;
++        for (const auto & accepted : pimpl->weight_split_accepted) {
++            ggml_tensor * w = accepted.w;
++            if (w == nullptr) {
++                continue;
++            }
++            const std::string name = w->name;
++            int il = -1;
++            if (sscanf(name.c_str(), "blk.%d.", &il) != 1) {
++                continue;
++            }
++            if (name.find(".ffn_up.weight") != std::string::npos) {
++                up_of[il] = { name, w, accepted.dev };
++            } else if (name.find(".ffn_gate.weight") != std::string::npos) {
++                gate_of[il] = { name, w, accepted.dev };
++            } else if (name.find(".ffn_down.weight") != std::string::npos) {
++                down_of[il] = { name, w, accepted.dev };
++            }
++        }
++
++        for (const auto & down_entry : down_of) {
++            const int il = down_entry.first;
++            const named_tensor & down = down_entry.second;
++            const auto it_up   = up_of.find(il);
++            const auto it_gate = gate_of.find(il);
++            if (it_up == up_of.end() || it_gate == gate_of.end()) {
++                continue;
++            }
++            const named_tensor & up   = it_up->second;
++            const named_tensor & gate = it_gate->second;
++
++            auto eligible = [&](const named_tensor & t) {
++                return t.w->data != nullptr && t.w->buffer != nullptr && ggml_backend_buffer_is_host(t.w->buffer);
++            };
++            if (!eligible(up) || !eligible(gate) || !eligible(down)) {
++                continue;
++            }
++            if (up.w == gate.w || up.w == down.w || gate.w == down.w) {
++                continue;
++            }
++            // the TP graph does not carry the FFN accumulator-precision rules (build_ffn): keep layers that
++            // need them on the ordinary row split
++            if (arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE || arch == LLM_ARCH_JAIS2 ||
++                up.w->type == GGML_TYPE_NVFP4 || gate.w->type == GGML_TYPE_NVFP4 || down.w->type == GGML_TYPE_NVFP4 ||
++                up.w->type == GGML_TYPE_F8_E4M3 || gate.w->type == GGML_TYPE_F8_E4M3 || down.w->type == GGML_TYPE_F8_E4M3) {
++                continue;
++            }
++
++            const int64_t n_ff = down.w->ne[0];
++            if (up.w->ne[1] != n_ff || gate.w->ne[1] != n_ff) {
++                continue;
++            }
++            const int64_t blck = ggml_blck_size(down.w->type);
++            if (blck <= 0 || n_ff < 2*blck) {
++                continue;
++            }
++            int64_t rows = (int64_t) (pimpl->weight_split_frac * n_ff);
++            rows = (rows / blck) * blck;
++            rows = std::max<int64_t>(blck, std::min<int64_t>(rows, n_ff - blck));
++
++            // decide everything static before the K shards are allocated: a bias or scale makes the
++            // graph fall back to the full weight, and a sequential gate is not LLM_FFN_PAR
++            if (il < 0 || (size_t) il >= layers.size()) {
++                continue;
++            }
++            const llama_layer & layer = layers[il];
++            // only architectures whose dense FFN is the plain build_ffn LLM_FFN_PAR path with a
++            // SILU/GELU activation: a custom ffn_act or a clamped shared-expert gate bypasses it
++            switch (arch) {
++                case LLM_ARCH_LLAMA:
++                case LLM_ARCH_QWEN2:
++                case LLM_ARCH_QWEN3:
++                case LLM_ARCH_GEMMA2:
++                case LLM_ARCH_GEMMA3:
++                case LLM_ARCH_MISTRAL3:
++                case LLM_ARCH_PHI3:
++                    break;
++                default:
++                    continue;
++            }
++            if (layer.ffn_act != nullptr || hparams.swiglu_clamp_shexp[il] > 1e-6f) {
++                continue;
++            }
++            if (layer.ffn_up_b || layer.ffn_gate_b || layer.ffn_down_b ||
++                layer.ffn_up_s || layer.ffn_gate_s || layer.ffn_down_s) {
++                continue;
++            }
++            if (up.w->ne[0] != gate.w->ne[0]) {
++                continue;
++            }
++            if (!weight_split_tp_supported(up.w, gate.w, down.w, down.dev, rows)) {
++                LLAMA_LOG_WARN("%s: blk.%d: the tensor-parallel FFN ops are not supported at %lld rows, keeping the row split\n",
++                        __func__, il, (long long) rows);
++                continue;
++            }
++
++            ffn_tp_rows[il] = rows;
++            ffn_tp_up[il]   = up.w;
++            ffn_tp_gate[il] = gate.w;
++            ffn_tp_down[il] = down.w;
++        }
++    }
++
++    for (const auto & accepted : pimpl->weight_split_accepted) {
++        ggml_tensor * w = accepted.w;
++        if (w == nullptr || w->data == nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
++            continue;
++        }
++        int il = -1;
++        if (sscanf(w->name, "blk.%d.", &il) != 1) {
++            il = -1;
++        }
++        const bool tp_layer = ffn_tp_rows.count(il) != 0;
++        const bool ksplit   = tp_layer && w == ffn_tp_down[il];
++        const int64_t M = w->ne[1];
++        int64_t rows;
++        if (ksplit || (tp_layer && (w == ffn_tp_up[il] || w == ffn_tp_gate[il]))) {
++            rows = ffn_tp_rows[il];
++        } else {
++            rows = (int64_t) (pimpl->weight_split_frac * M);
++            rows = std::max<int64_t>(1, std::min<int64_t>(rows, M - 1));
++        }
++        entries.push_back({ w->name, w, accepted.dev, rows, nullptr, ksplit, nullptr });
++    }
++
++    if (entries.empty()) {
++        LLAMA_LOG_INFO("%s: no matching weights to split\n", __func__);
++        return;
++    }
++
++    // one context holds the host views for the whole model
++    ggml_init_params view_params = {
++        /* .mem_size   = */ ggml_tensor_overhead()*entries.size() + 512,
++        /* .mem_buffer = */ nullptr,
++        /* .no_alloc   = */ true,
++    };
++    ggml_context_ptr view_ctx_owner { ggml_init(view_params) };
++    if (!view_ctx_owner) {
++        throw std::runtime_error(format("%s: failed to create the view context", __func__));
++    }
++    ggml_context * view_ctx = view_ctx_owner.get();
++    pimpl->weight_split_ctxs.emplace_back(std::move(view_ctx_owner));
++
++    // the CPU halves of the K splits are real tensors (a column range is not a contiguous view),
++    // one host context and one host buffer for the whole model
++    std::vector<size_t> k_idxs;
++    for (size_t i = 0; i < entries.size(); ++i) {
++        if (entries[i].ksplit) {
++            k_idxs.push_back(i);
++        }
++    }
++    if (!k_idxs.empty()) {
++        ggml_init_params host_params = {
++            /* .mem_size   = */ ggml_tensor_overhead()*k_idxs.size() + 512,
++            /* .mem_buffer = */ nullptr,
++            /* .no_alloc   = */ true,
++        };
++        ggml_context_ptr host_ctx_owner { ggml_init(host_params) };
++        if (!host_ctx_owner) {
++            throw std::runtime_error(format("%s: failed to create the host context", __func__));
++        }
++        for (const size_t i : k_idxs) {
++            entry & e = entries[i];
++            e.w_c = ggml_new_tensor_2d(host_ctx_owner.get(), e.w->type, e.w->ne[0] - e.rows, e.w->ne[1]);
++            ggml_format_name(e.w_c, "%s (split cpu)", e.name.c_str());
++        }
++        ggml_backend_buffer_ptr host_buf { ggml_backend_alloc_ctx_tensors_from_buft(host_ctx_owner.get(), ggml_backend_cpu_buffer_type()) };
++        if (!host_buf) {
++            throw std::runtime_error(format("%s: failed to allocate the host split weights", __func__));
++        }
++        ggml_backend_buffer_set_usage(host_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        for (const size_t i : k_idxs) {
++            entry & e = entries[i];
++            const size_t src_off = ggml_row_size(e.w->type, e.rows);
++            const size_t dst_row = ggml_row_size(e.w->type, e.w->ne[0] - e.rows);
++            for (int64_t j = 0; j < e.w->ne[1]; ++j) {
++                memcpy((char *) e.w_c->data + j * e.w_c->nb[1],
++                       (const char *) e.w->data + j * e.w->nb[1] + src_off, dst_row);
++            }
++        }
++        pimpl->weight_split_ctxs.emplace_back(std::move(host_ctx_owner));
++        pimpl->weight_split_bufs.emplace_back(std::move(host_buf));
++    }
++
++    std::map<ggml_backend_dev_t, size_t> gpu_bytes_per_dev;
++    size_t total_gpu = 0;
++
++    // one context and one buffer per device, not per tensor: create all of a device's GPU
++    // prefixes first, allocate them in one call, then upload each
++    std::map<ggml_backend_dev_t, std::vector<size_t>> entries_per_dev;
++    for (size_t i = 0; i < entries.size(); ++i) {
++        entries_per_dev[entries[i].dev].push_back(i);
++    }
++
++    for (const auto & [dev, idxs] : entries_per_dev) {
++        ggml_init_params gpu_params = {
++            /* .mem_size   = */ ggml_tensor_overhead()*idxs.size() + 512,
++            /* .mem_buffer = */ nullptr,
++            /* .no_alloc   = */ true,
++        };
++        ggml_context_ptr gpu_ctx { ggml_init(gpu_params) };
++        if (!gpu_ctx) {
++            throw std::runtime_error(format("%s: failed to create a GPU context", __func__));
++        }
++
++        for (const size_t i : idxs) {
++            entry & e = entries[i];
++            if (e.ksplit) {
++                e.w_g = ggml_new_tensor_2d(gpu_ctx.get(), e.w->type, e.rows, e.w->ne[1]);
++            } else {
++                e.w_g = ggml_new_tensor_2d(gpu_ctx.get(), e.w->type, e.w->ne[0], e.rows);
++            }
++            ggml_format_name(e.w_g, "%s (split gpu)", e.name.c_str());
++        }
++
++        ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(gpu_ctx.get(), ggml_backend_dev_buffer_type(dev)) };
++        if (!buf) {
++            throw std::runtime_error(format("%s: failed to allocate the split weights on %s", __func__, ggml_backend_dev_name(dev)));
++        }
++        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++        for (const size_t i : idxs) {
++            entry & e = entries[i];
++
++            if (e.ksplit) {
++                // a column range of every row: pack the row segments and upload once
++                const size_t seg = ggml_row_size(e.w->type, e.rows);
++                std::vector<char> tmp(seg * e.w->ne[1]);
++                for (int64_t j = 0; j < e.w->ne[1]; ++j) {
++                    memcpy(tmp.data() + j * seg, (const char *) e.w->data + j * e.w->nb[1], seg);
++                }
++                ggml_backend_tensor_set(e.w_g, tmp.data(), 0, tmp.size());
++                pimpl->ffn_tp_map.emplace(e.w, llama_ffn_tp{e.w_g, e.w_c, e.rows});
++
++                const size_t gpu_bytes = ggml_nbytes(e.w_g);
++                total_gpu += gpu_bytes;
++                gpu_bytes_per_dev[dev] += gpu_bytes;
++                LLAMA_LOG_INFO("%s: %s: K = %lld, %lld columns on the GPU (%.1f MiB)\n",
++                        __func__, e.name.c_str(), (long long) e.w->ne[0], (long long) e.rows, gpu_bytes / 1024.0 / 1024.0);
++                continue;
++            }
++
++            // the weight is in host memory, with mmap its data is the mapped file
++            ggml_backend_tensor_set(e.w_g, e.w->data, 0, e.rows * e.w->nb[1]);
++
++            ggml_tensor * w_c = ggml_view_2d(view_ctx, e.w, e.w->ne[0], e.w->ne[1] - e.rows, e.w->nb[1], e.rows * e.w->nb[1]);
++            ggml_format_name(w_c, "%s (split cpu)", e.name.c_str());
++            if (ggml_backend_view_init(w_c) != GGML_STATUS_SUCCESS) {
++                throw std::runtime_error(format("%s: failed to init the view of %s", __func__, e.name.c_str()));
++            }
++
++            pimpl->weight_split_map.emplace(e.w, llama_weight_split{e.w_g, w_c, e.rows});
++
++            const size_t gpu_bytes = e.rows * e.w->nb[1];
++            total_gpu += gpu_bytes;
++            gpu_bytes_per_dev[dev] += gpu_bytes;
++            LLAMA_LOG_INFO("%s: %s: M = %lld, %lld rows on the GPU (%.1f MiB)\n",
++                    __func__, e.name.c_str(), (long long) e.w->ne[1], (long long) e.rows, gpu_bytes / 1024.0 / 1024.0);
++        }
++
++        pimpl->weight_split_ctxs.emplace_back(std::move(gpu_ctx));
++        pimpl->weight_split_bufs.emplace_back(std::move(buf));
++    }
++
++    for (const auto & [dev, bytes] : gpu_bytes_per_dev) {
++        LLAMA_LOG_INFO("%s: %s: %.1f MiB of split weights on the GPU\n",
++                __func__, ggml_backend_dev_name(dev), bytes / 1024.0 / 1024.0);
++    }
++    LLAMA_LOG_INFO("%s: split %zu weights, %.1f MiB on the GPU\n", __func__, entries.size(), total_gpu / 1024.0 / 1024.0);
++
++    set_split_waits(true);
++    pimpl->weight_split_waits = true;
++}
++
+ // make one Hadamard matrix per block size and one sign vector per width (the GGUF does not contain them)
+ // each tensor goes on the buffer type of its weights (never a CPU extra type), and each transform goes in hdmd.rot or hdmd.inv
+ void llama_model_base::load_tensors_hadamard() {
+@@ -2502,15 +2949,226 @@ void llama_model_base::load_tensors_hadamard() {
+             __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
+ }
+ 
++// whether a tensor name matches an explicit -ot tensor override
++bool llama_model_base::tensor_has_buft_override(const std::string & name) const {
++    if (params.tensor_buft_overrides == nullptr) {
++        return false;
++    }
++    for (const auto * overrides = params.tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
++        if (std::regex_search(name, std::regex(overrides->pattern))) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// one decision for LLAMA_WEIGHT_SPLIT, shared by create_tensor (which forces plain host placement)
++// and load_tensors_split: a matching 2D weight with at least two rows, on a non-CPU layer, with no
++// explicit -ot override and not a trainable/parameter tensor
++bool llama_model_base::weight_split_eligible(const char * name, int il, bool is_2d, int64_t ne1,
++        bool has_override, bool is_param) const {
++    if (!pimpl->weight_split || is_param || has_override) {
++        return false;
++    }
++    // routers and expert stacks need their own accumulator precision or layout: never split them
++    if (strstr(name, "ffn_gate_inp") != nullptr || strstr(name, "_exps") != nullptr ||
++        strstr(name, "_shexp") != nullptr || strstr(name, "_chexp") != nullptr) {
++        return false;
++    }
++    if (!std::regex_search(name, pimpl->weight_split_pattern)) {
++        return false;
++    }
++    if (!is_2d || ne1 < 2) {
++        return false;
++    }
++    if (il < 0 || (size_t) il >= pimpl->dev_layer.size()) {
++        return false;
++    }
++    return ggml_backend_dev_type(pimpl->dev_layer[il].dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
++}
++
++// probe the three ops a split weight builds: the GPU half mat-mul, the CPU half mat-mul and the concat
++bool llama_model_base::weight_split_supported(const ggml_tensor * w, ggml_backend_dev_t gpu_dev, int64_t rows) const {
++    if (w == nullptr) {
++        return false;
++    }
++    const int64_t M = w->ne[1];
++    if (rows <= 0 || rows >= M) {
++        return false;
++    }
++    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++    if (cpu_dev == nullptr) {
++        return false;
++    }
++
++    ggml_init_params params = {
++        /*.mem_size   =*/ ggml_tensor_overhead()*16 + 512,
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx { ggml_init(params) };
++    if (!ctx) {
++        throw std::runtime_error(format("%s: failed to create the probe context", __func__));
++    }
++
++    ggml_tensor * w_g = ggml_new_tensor_2d(ctx.get(), w->type, w->ne[0], rows);
++    ggml_tensor * w_c = ggml_new_tensor_2d(ctx.get(), w->type, w->ne[0], M - rows);
++    // one token is the decode shape; the activation is F32 in the graph
++    ggml_tensor * cur = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, w->ne[0], 1);
++
++    ggml_tensor * y_g = ggml_mul_mat(ctx.get(), w_g, cur);
++    ggml_tensor * y_c = ggml_mul_mat(ctx.get(), w_c, cur);
++    ggml_tensor * cat = ggml_concat(ctx.get(), y_g, y_c, 0);
++
++    // supports_op may read the buffer type of the sources
++    ggml_backend_buffer_ptr buf_g { ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(gpu_dev), 0) };
++    ggml_backend_buffer_ptr buf_c { ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(cpu_dev), 0) };
++    if (!buf_g || !buf_c) {
++        return false;
++    }
++    w_g->buffer = buf_g.get();
++    w_c->buffer = buf_c.get();
++
++    const bool supported =
++        ggml_backend_dev_supports_op(gpu_dev, y_g) &&
++        ggml_backend_dev_supports_op(cpu_dev, y_c) &&
++        ggml_backend_dev_supports_op(gpu_dev, cat);
++
++    w_g->buffer = nullptr;
++    w_c->buffer = nullptr;
++    return supported;
++}
++
++// probe the tensor-parallel FFN graph at the rounded row count: both halves of up/gate and down,
++// the gated activation on each backend and the ADD join that brings the CPU partial sum back
++bool llama_model_base::weight_split_tp_supported(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * down,
++        ggml_backend_dev_t gpu_dev, int64_t rows) const {
++    if (up == nullptr || gate == nullptr || down == nullptr) {
++        return false;
++    }
++    const int64_t n_ff = down->ne[0];
++    // a sequential gate reads the output of up, so its input width is n_ff, not n_embd
++    if (rows <= 0 || rows >= n_ff || up->ne[0] != gate->ne[0]) {
++        return false;
++    }
++    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++    if (cpu_dev == nullptr) {
++        return false;
++    }
++
++    ggml_init_params params = {
++        /*.mem_size   =*/ ggml_tensor_overhead()*64 + 512,
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx { ggml_init(params) };
++    if (!ctx) {
++        throw std::runtime_error(format("%s: failed to create the probe context", __func__));
++    }
++
++    ggml_tensor * cur = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, up->ne[0], 1);
++
++    ggml_tensor * up_g   = ggml_new_tensor_2d(ctx.get(), up->type,   up->ne[0],   rows);
++    ggml_tensor * gate_g = ggml_new_tensor_2d(ctx.get(), gate->type, gate->ne[0], rows);
++    ggml_tensor * up_c   = ggml_new_tensor_2d(ctx.get(), up->type,   up->ne[0],   up->ne[1] - rows);
++    ggml_tensor * gate_c = ggml_new_tensor_2d(ctx.get(), gate->type, gate->ne[0], gate->ne[1] - rows);
++    ggml_tensor * down_g = ggml_new_tensor_2d(ctx.get(), down->type, rows,        down->ne[1]);
++    ggml_tensor * down_c = ggml_new_tensor_2d(ctx.get(), down->type, n_ff - rows, down->ne[1]);
++
++    ggml_tensor * y_up_g   = ggml_mul_mat(ctx.get(), up_g,   cur);
++    ggml_tensor * y_gate_g = ggml_mul_mat(ctx.get(), gate_g, cur);
++    ggml_tensor * y_up_c   = ggml_mul_mat(ctx.get(), up_c,   cur);
++    ggml_tensor * y_gate_c = ggml_mul_mat(ctx.get(), gate_c, cur);
++
++    // supports_op may read the buffer type of the sources
++    ggml_backend_buffer_ptr buf_g { ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(gpu_dev), 0) };
++    ggml_backend_buffer_ptr buf_c { ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(cpu_dev), 0) };
++    if (!buf_g || !buf_c) {
++        return false;
++    }
++    up_g->buffer   = buf_g.get();
++    gate_g->buffer = buf_g.get();
++    down_g->buffer = buf_g.get();
++    up_c->buffer   = buf_c.get();
++    gate_c->buffer = buf_c.get();
++    down_c->buffer = buf_c.get();
++
++    bool supported =
++        ggml_backend_dev_supports_op(gpu_dev, y_up_g) &&
++        ggml_backend_dev_supports_op(gpu_dev, y_gate_g) &&
++        ggml_backend_dev_supports_op(cpu_dev, y_up_c) &&
++        ggml_backend_dev_supports_op(cpu_dev, y_gate_c);
++
++    // the graph may use any of the split GLU ops, so probe them all on both backends
++    ggml_tensor * h_g = nullptr;
++    ggml_tensor * h_c = nullptr;
++    const ggml_glu_op glu_ops[] = {
++        GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_GEGLU_ERF, GGML_GLU_OP_REGLU,
++    };
++    for (const ggml_glu_op op : glu_ops) {
++        h_g = ggml_glu_split(ctx.get(), y_gate_g, y_up_g, op);
++        h_c = ggml_glu_split(ctx.get(), y_gate_c, y_up_c, op);
++        supported = supported &&
++            ggml_backend_dev_supports_op(gpu_dev, h_g) &&
++            ggml_backend_dev_supports_op(cpu_dev, h_c);
++    }
++
++    ggml_tensor * y_down_g = ggml_mul_mat(ctx.get(), down_g, h_g);
++    ggml_tensor * y_down_c = ggml_mul_mat(ctx.get(), down_c, h_c);
++    ggml_tensor * y        = ggml_add(ctx.get(), y_down_g, y_down_c);
++
++    supported = supported &&
++        ggml_backend_dev_supports_op(gpu_dev, y_down_g) &&
++        ggml_backend_dev_supports_op(cpu_dev, y_down_c) &&
++        ggml_backend_dev_supports_op(gpu_dev, y);
++
++    up_g->buffer   = nullptr;
++    gate_g->buffer = nullptr;
++    down_g->buffer = nullptr;
++    up_c->buffer   = nullptr;
++    gate_c->buffer = nullptr;
++    down_c->buffer = nullptr;
++    return supported;
++}
++
+ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+     const buft_list_t * buft_list_layer = nullptr;
+     if (tn.bid != -1) {
+         // blocks that are not model layers (e.g. the blocks of a head) go with the output
+         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
+     }
+-    return ml.create_tensor(
++    const std::string tn_name = tn.str();
++    const bool is_2d = ne.size() == 2;
++    const int64_t ne1 = is_2d ? *(ne.begin() + 1) : 0;
++    const bool has_override = pimpl->weight_split && tensor_has_buft_override(tn_name);
++    // flags that mean this is not a plain loaded weight (unused, duplicated, or read row by row)
++    const bool is_param = (flags & (TENSOR_SKIP | TENSOR_DUPLICATED | TENSOR_READ_LAZY)) != 0;
++    const bool force_cpu = weight_split_eligible(tn_name.c_str(), tn.bid, is_2d, ne1, has_override, is_param);
++
++    if (pimpl->weight_split && has_override && !force_cpu && !pimpl->weight_split_override_warned &&
++        std::regex_search(tn_name, pimpl->weight_split_pattern)) {
++        pimpl->weight_split_override_warned = true;
++        LLAMA_LOG_WARN("%s: %s has an explicit tensor override, it is not split\n", __func__, tn_name.c_str());
++    }
++
++    ggml_tensor * w = ml.create_tensor(
+         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+-        tn, ne, flags);
++        tn, ne, flags, force_cpu);
++
++    // record the weights whose split ops the devices support; load_tensors_split uses exactly this list
++    if (force_cpu && w != nullptr) {
++        const ggml_backend_dev_t gpu_dev = pimpl->dev_layer[tn.bid].dev;
++        int64_t rows = (int64_t) (pimpl->weight_split_frac * ne1);
++        rows = std::max<int64_t>(1, std::min<int64_t>(rows, ne1 - 1));
++        if (weight_split_supported(w, gpu_dev, rows)) {
++            pimpl->weight_split_accepted.push_back({ w, gpu_dev });
++        } else {
++            LLAMA_LOG_WARN("%s: %s is not split: the split ops are not supported on %s\n",
++                    __func__, tn_name.c_str(), ggml_backend_dev_name(gpu_dev));
++        }
++    }
++
++    return w;
+ }
+ 
+ std::string llama_model::arch_name() const {
+@@ -2574,6 +3232,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
+             }
+         }
+     }
++    // the split GPU halves are separate buffers, not part of ctxs_bufs
++    for (const auto & buf : pimpl->weight_split_bufs) {
++        ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
++    }
+     return ret;
+ }
+ 
+@@ -2868,6 +3530,29 @@ bool llama_model::has_tensor_overrides() const {
+     return pimpl->has_tensor_overrides;
+ }
+ 
++bool llama_model::has_weight_split() const {
++    return !pimpl->weight_split_map.empty();
++}
++
++const llama_weight_split * llama_model::get_weight_split(const ggml_tensor * w) const {
++    const auto it = pimpl->weight_split_map.find(w);
++    return it == pimpl->weight_split_map.end() ? nullptr : &it->second;
++}
++
++const llama_ffn_tp * llama_model::get_ffn_tp(const ggml_tensor * w) const {
++    const auto it = pimpl->ffn_tp_map.find(w);
++    return it == pimpl->ffn_tp_map.end() ? nullptr : &it->second;
++}
++
++bool llama_model::is_weight_split_half(const ggml_tensor * w) const {
++    for (const auto & [_, sp] : pimpl->weight_split_map) {
++        if (sp.gpu == w || sp.cpu == w) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ const ggml_tensor * llama_model::get_tensor(const char * name) const {
+     auto it = std::find_if(tensors_by_name.begin(), tensors_by_name.end(),
+             [name](const std::pair<std::string, ggml_tensor *> & it) {
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 1b7ea1ce..d451c308 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -765,6 +765,21 @@ struct llama_rope_params {
+     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
+ };
+ 
++// one weight split across two buses: the first `rows` output rows are on the GPU, the rest on the CPU
++struct llama_weight_split {
++    struct ggml_tensor * gpu = nullptr;
++    struct ggml_tensor * cpu = nullptr;
++    int64_t rows = 0;
++};
++
++// tensor-parallel FFN: ffn_down is split by input columns (K), the first `rows` on the GPU,
++// so the activated up/gate halves stay on the device that computed them
++struct llama_ffn_tp {
++    struct ggml_tensor * down_gpu = nullptr;
++    struct ggml_tensor * down_cpu = nullptr;
++    int64_t rows = 0;
++};
++
+ struct llama_model {
+     llm_type type = LLM_TYPE_UNKNOWN;
+     llm_arch arch = LLM_ARCH_UNKNOWN;
+@@ -988,6 +1003,17 @@ struct llama_model {
+ 
+     bool has_tensor_overrides() const;
+ 
++    // whether any weight was accepted by the dual-bus split (LLAMA_WEIGHT_SPLIT)
++    bool has_weight_split() const;
++
++    // the split of w, or nullptr if w is not split (LLAMA_WEIGHT_SPLIT)
++    const llama_weight_split * get_weight_split(const struct ggml_tensor * w) const;
++    // whether w is one of the halves created by the split (the GPU half or the CPU view)
++    bool is_weight_split_half(const struct ggml_tensor * w) const;
++
++    // the K split of ffn_down for w, or nullptr if this layer has no tensor-parallel FFN
++    const llama_ffn_tp * get_ffn_tp(const struct ggml_tensor * w) const;
++
+     const struct ggml_tensor * get_tensor(const char * name) const;
+ 
+     // the RoPE of a layer, used by both the model graph and the K-shift
+@@ -1071,6 +1097,19 @@ struct llama_model_base : public llama_model {
+     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
+     void load_tensors_hadamard();
+ 
++    // helper: split the matching weights over the GPU and the CPU (LLAMA_WEIGHT_SPLIT)
++    void load_tensors_split();
++
++    // helper: the one LLAMA_WEIGHT_SPLIT eligibility decision, shared by create_tensor and load_tensors_split
++    bool weight_split_eligible(const char * name, int il, bool is_2d, int64_t ne1, bool has_override, bool is_param) const;
++    // helper: whether the split ops for w (GPU half mat-mul, CPU half mat-mul, concat) are supported
++    bool weight_split_supported(const ggml_tensor * w, ggml_backend_dev_t gpu_dev, int64_t rows) const;
++    // helper: whether the tensor-parallel FFN graph of up/gate/down is supported at the rounded row count
++    bool weight_split_tp_supported(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * down,
++            ggml_backend_dev_t gpu_dev, int64_t rows) const;
++    // helper: whether a tensor name matches an explicit -ot tensor override
++    bool tensor_has_buft_override(const std::string & name) const;
++
+     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
+     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
+ 
+diff --git a/src/models/deepseek41.cpp b/src/models/deepseek41.cpp
+index 96de9041..41403b80 100644
+--- a/src/models/deepseek41.cpp
++++ b/src/models/deepseek41.cpp
+@@ -877,7 +877,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
+ 
+         // the reference computes the router in F32: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/1bae0e1088993b9b82de08f59de5be5a34e42170/inference/model.py#L813
+         ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, cur);
+-        ggml_prec_set_acc(logits, GGML_PREC_F32);
++        set_acc_prec(logits, GGML_PREC_F32);
+         cb(logits, "ffn_moe_logits", il);
+ 
+         // image (embedding) tokens use the vision router bias, as DeepSeek-V4
+diff --git a/tools/imatrix/imatrix.cpp b/tools/imatrix/imatrix.cpp
+index 7abd83ea..c46bbcde 100644
+--- a/tools/imatrix/imatrix.cpp
++++ b/tools/imatrix/imatrix.cpp
+@@ -1963,6 +1963,17 @@ int main(int argc, char ** argv) {
+     params.cb_eval_user_data = NULL;
+     params.warmup = false;
+ 
++    // the split renames and slices the weights, so the statistics would not match the quantizer's weight names;
++    // an env check (not a model accessor) keeps the tool on the public llama.h API
++    if (const char * ws = getenv("LLAMA_WEIGHT_SPLIT")) {
++        char * end = nullptr;
++        const float frac = strtof(ws, &end);
++        if (end != ws && *end == '\0' && frac > 0.0f && frac < 1.0f) {
++            LOG_ERR("%s : LLAMA_WEIGHT_SPLIT is set: imatrix statistics would not match the quantizer's weight names; unset it\n", __func__);
++            return 1;
++        }
++    }
++
+     // init
+     auto llama_init = common_init_from_params(params);
+ 
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+index 5cbdda14..d8cfc7ee 100644
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -2355,13 +2355,17 @@ int llama_bench(int argc, char ** argv) {
+             uint32_t n_ctx_needed = std::max<uint32_t>(inst.n_prompt + inst.n_gen + inst.n_depth, inst.fit_min_ctx);
+             cparams.n_ctx = std::max(cparams.n_ctx, n_ctx_needed);
+ 
+-            common_fit_params({ inst.model }, &mparams, &cparams,
++            const common_params_fit_status fit_status = common_fit_params({ inst.model }, &mparams, &cparams,
+                 fit_tensor_split.data(),
+                 fit_overrides.data(),
+                 margins.data(),
+                 inst.fit_min_ctx,
+                 nullptr,
+                 params.verbose ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
++            if (fit_status == COMMON_PARAMS_FIT_STATUS_WEIGHT_SPLIT) {
++                fprintf(stderr, "%s: error: LLAMA_WEIGHT_SPLIT is active and --fit cannot plan the split GPU weights: run with --fit off, or unset LLAMA_WEIGHT_SPLIT\n", __func__);
++                return 1;
++            }
+        }
+ 
+         // keep the same model between tests when possible
+-- 
+2.56.1.windows.1
+
